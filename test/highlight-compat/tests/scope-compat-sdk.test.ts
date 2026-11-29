@@ -258,6 +258,20 @@ function assertScopesMatchAtOffsets(actual: ScopeResult, expected: ScopeResult, 
   }
 }
 
+function assertSameScopes(actual: ScopeResult, expected: ScopeResult): void {
+  expect(actual.window).toEqual(expected.window);
+  expect(actual.scopes).toEqual(expected.scopes);
+  expect(actual.segments.length).toBe(expected.segments.length);
+  const expectedPaths = new Map(expected.paths.map((path, id) => [path.join(','), id]));
+  const pathIds = actual.paths.map(path => expectedPaths.get(path.join(',')));
+  for (let i = 0; i < actual.segments.length; i += 3) {
+    const matches = actual.segments[i] === expected.segments[i]
+      && actual.segments[i + 1] === expected.segments[i + 1]
+      && pathIds[actual.segments[i + 2]] === expected.segments[i + 2];
+    if (!matches) throw new Error(`Scope segment differs at index ${actual.segments[i]}`);
+  }
+}
+
 function assertReferencedPathsOnly(result: ScopeResult): void {
   const referenced = new Set<number>([0]);
   for (let i = 2; i < result.segments.length; i += 3) referenced.add(result.segments[i]);
@@ -504,6 +518,91 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
       parser.delete();
       buffer.delete();
       customPack.dispose();
+      pack.dispose();
+    }
+  });
+
+  it('keeps a TypeScript edit local in a run of 500,000 comment siblings', async () => {
+    const { binding, compat } = await loadSdk();
+    const pack = await loadPackFromDisk(compat, binding, 'typescript');
+    const parser = new binding.Parser();
+    parser.setLanguage(await loadLanguage(binding, 'typescript'));
+    const source = '//\n'.repeat(500_000);
+    const buffer = new binding.TextBuffer(source);
+    const tree = parser.parse(buffer);
+    if (!tree) throw new Error('Parse returned null');
+    const state: EditState = { source, tree };
+    const session = compat.createSession(pack);
+    try {
+      expect(tree.rootNode.namedChildCount).toBe(500_000);
+      session.update(tree, buffer);
+      const from = 3 * 250_000;
+      const to = from + 2;
+      const insert = 'const value = 42; //';
+      const changedRanges = applyTreeEdit(binding, parser, buffer, state, from, to, insert);
+      const updated = session.update(state.tree, buffer, {
+        edits: [{ from, to, insertLength: insert.length }], changedRanges, source: state.source,
+      });
+      const invalidation = session.lastInvalidation;
+      expect(invalidation?.mode).toBe('local-range');
+      expect(invalidation?.newRange.from).toBeGreaterThanOrEqual(from - 6);
+      expect(invalidation?.newRange.to).toBeLessThanOrEqual(from + insert.length + 6);
+      expect(scopeAtOffset(updated, from + 'const value = '.length)).toContain('constant.numeric.decimal.ts');
+      assertSameScopes(updated, compat.highlightTree(pack, state.tree, buffer));
+    } finally {
+      state.tree.delete();
+      parser.delete();
+      buffer.delete();
+      pack.dispose();
+    }
+  }, 60_000);
+
+  const decoratedClass = 'const before = 0;\n'.repeat(12) + `class Example {
+  before = 0;
+  /** Method docs. */
+  @first
+  // Between decorators.
+  @second(1)
+  method() {
+    const value =
+      42; // trailing
+    return value;
+  }
+  after = 0;
+}
+` + 'const after = 0;\n'.repeat(12);
+
+  it.each([
+    ['decorator', 'typescript', decoratedClass, 'second(1)', 'replacement("value")'],
+    ['leading JSDoc', 'typescript', decoratedClass, '/** Method docs. */', '/* Method docs. */'],
+    ['trailing comment', 'typescript', decoratedClass, '// trailing', '/* trailing */'],
+    ['multiline declaration', 'typescript', decoratedClass, '42', '"value"'],
+    ['JSON object', 'json', `{"before":0,"target":{"value":42},"after":null,${'"padding":false,'.repeat(12)}"end":0}`, '42', '"value"'],
+    ['JSON array', 'json', `[false,{"value":42},null,${'true,'.repeat(12)}0]`, '42', '"value"'],
+  ])('matches full scope resolution after editing a %s', async (_, languageId, source, target, insert) => {
+    const { binding, compat } = await loadSdk();
+    const pack = await loadPackFromDisk(compat, binding, languageId);
+    const buffer = new binding.TextBuffer(source);
+    const parser = new binding.Parser();
+    parser.setLanguage(await loadLanguage(binding, languageId));
+    const tree = parser.parse(buffer);
+    if (!tree) throw new Error('Parse returned null');
+    const state: EditState = { source, tree };
+    const session = compat.createSession(pack);
+    try {
+      session.update(tree, buffer);
+      const from = source.indexOf(target);
+      const to = from + target.length;
+      const changedRanges = applyTreeEdit(binding, parser, buffer, state, from, to, insert);
+      const updated = session.update(state.tree, buffer, {
+        edits: [{ from, to, insertLength: insert.length }], changedRanges, source: state.source,
+      });
+      expect(session.lastInvalidation?.mode).toBe('local-range');
+      assertSameScopes(updated, compat.highlightTree(pack, state.tree, buffer));
+    } finally {
+      state.tree.delete();
+      parser.delete();
+      buffer.delete();
       pack.dispose();
     }
   });

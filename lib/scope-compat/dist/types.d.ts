@@ -16,6 +16,16 @@ export interface TreeSitterNode {
     readonly hasError: boolean;
     readonly namedChildCount: number;
     namedChild(index: number): TreeSitterNode | null;
+    firstNamedChildForIndex?(index: number): TreeSitterNode | null;
+    walk?(): TreeSitterCursor;
+}
+export interface TreeSitterCursor {
+    readonly nodeIsNamed: boolean;
+    readonly startIndex: number;
+    readonly endIndex: number;
+    gotoFirstChild(): boolean;
+    gotoNextSibling(): boolean;
+    delete(): void;
 }
 export interface TreeSitterTree {
     readonly language: TreeSitterLanguage;
