@@ -50,6 +50,8 @@ export class ScopePack {
   readonly rootScope: string;
   readonly scopeSuffix: string;
   readonly localInvalidation: boolean;
+  /** @internal */
+  readonly independentAttachments: boolean;
   readonly scopes: readonly string[];
   readonly patternCount: number;
 
@@ -68,6 +70,7 @@ export class ScopePack {
     this.rootScope = definition.rootScope;
     this.scopeSuffix = definition.scopeSuffix;
     this.localInvalidation = Boolean(definition.localInvalidation);
+    this.independentAttachments = definition.localInvalidation === 'independent-attachments';
     this.scopes = Object.freeze(Array.from(scopes));
     this.patternCount = patternCount;
   }

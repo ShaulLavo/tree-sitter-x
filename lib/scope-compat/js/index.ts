@@ -9,6 +9,7 @@ export type {
   CompileThemeOptions,
   FallbackHighlightOptions,
   HighlightOptions,
+  LocalInvalidation,
   PackDefinition,
   ResolveThemeOptions,
   ScopeCompatErrorReason,

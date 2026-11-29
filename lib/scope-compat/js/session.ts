@@ -7,6 +7,7 @@ import type {
   SessionChange,
   SessionInvalidation,
   StyledResult,
+  TreeSitterCursor,
   TreeSitterNode,
   TreeSitterTextBuffer,
   TreeSitterTree,
@@ -41,24 +42,8 @@ function canDescend(isJson: boolean, parentType: string, childType: string): boo
   return JS_TS_EXPANDABLE.has(childType) || JS_TS_TRANSPARENT.has(childType);
 }
 
-function lowerBoundChild(parent: TreeSitterNode, count: number, offset: number): number {
-  let lo = 0;
-  let hi = count;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    const child = parent.namedChild(mid);
-    if (child && child.endIndex < offset) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
 function containingNamedChild(parent: TreeSitterNode, span: TextSpan): TreeSitterNode | undefined {
-  const count = parent.namedChildCount;
-  if (count <= 0) return undefined;
-  const index = lowerBoundChild(parent, count, span.from);
-  if (index >= count) return undefined;
-  const child = parent.namedChild(index);
+  const child = parent.firstNamedChildForIndex?.(Math.max(0, span.from - 1));
   return child && child.startIndex <= span.from && child.endIndex >= span.to ? child : undefined;
 }
 
@@ -76,21 +61,60 @@ function deepestSafeContainer(root: TreeSitterNode, languageId: string, span: Te
   return best;
 }
 
+function nextNamedSibling(cursor: TreeSitterCursor): boolean {
+  while (cursor.gotoNextSibling()) {
+    if (cursor.nodeIsNamed) return true;
+  }
+  return false;
+}
+
 function isLeadingAttachment(type: string): boolean {
   return type === 'decorator' || type === 'comment';
 }
 
-function widenSiblingBounds(container: TreeSitterNode, count: number, span: TextSpan): { lo: number; hi: number } {
-  let lo = Math.min(lowerBoundChild(container, count, span.from), count - 1);
-  while (lo > 0 && (container.namedChild(lo - 1)?.endIndex ?? -1) >= span.from) lo--;
-  let hi = lo;
-  while (hi + 1 < count && (container.namedChild(hi + 1)?.startIndex ?? Number.MAX_SAFE_INTEGER) <= span.to) hi++;
-  lo = Math.max(0, lo - 1);
-  while (lo > 0 && isLeadingAttachment(container.namedChild(lo)?.type ?? '')) lo--;
-  hi = Math.min(count - 1, hi + 1);
-  while (hi + 1 < count && isLeadingAttachment(container.namedChild(hi)?.type ?? '')) hi++;
-  while (hi + 1 < count && container.namedChild(hi + 1)?.type === 'comment') hi++;
-  return { lo, hi };
+function endAfterSibling(cursor: TreeSitterCursor, boundary: number, independentAttachments: boolean): number {
+  let to = cursor.endIndex;
+  while (nextNamedSibling(cursor)) {
+    if (independentAttachments || cursor.nodeType !== 'comment') return to;
+    to = cursor.endIndex;
+  }
+  return boundary;
+}
+
+function widenRight(cursor: TreeSitterCursor, span: TextSpan, boundary: number, independentAttachments: boolean): number {
+  while (nextNamedSibling(cursor)) {
+    if (cursor.startIndex <= span.to) continue;
+    if (!independentAttachments && isLeadingAttachment(cursor.nodeType)) continue;
+    return endAfterSibling(cursor, boundary, independentAttachments);
+  }
+  return boundary;
+}
+
+function widenSiblingBounds(
+  cursor: TreeSitterCursor,
+  span: TextSpan,
+  boundary: TextSpan,
+  independentAttachments: boolean,
+): TextSpan | undefined {
+  if (!cursor.gotoFirstChild()) return undefined;
+  if (!cursor.nodeIsNamed && !nextNamedSibling(cursor)) return undefined;
+  let from = boundary.from;
+  let previous = boundary.from;
+  let first = true;
+  // Track the left boundary during the forward pass because a backward cursor
+  // step across a line can rescan all preceding siblings to recover its position.
+  do {
+    if (cursor.endIndex >= span.from) {
+      const to = widenRight(cursor, span, boundary.to, independentAttachments);
+      return { from: Math.min(span.from, previous), to };
+    }
+    from = previous;
+    if (!first && (independentAttachments || !isLeadingAttachment(cursor.nodeType))) {
+      previous = cursor.startIndex;
+    }
+    first = false;
+  } while (nextNamedSibling(cursor));
+  return { from: Math.min(span.from, from), to: boundary.to };
 }
 
 function isSplitUnit(source: string, offset: number): boolean {
@@ -129,6 +153,7 @@ function computeLocalWindow(
   oldLength: number,
   newLength: number,
   change: SessionChange,
+  independentAttachments: boolean,
 ): { readonly oldRange: TextSpan; readonly newRange: TextSpan } | undefined {
   if (!change.edits.length || !Array.isArray(change.changedRanges) || newLength === 0) return undefined;
   const edits = editHull(change.edits, oldLength, newLength);
@@ -145,14 +170,20 @@ function computeLocalWindow(
   const hull: TextSpan = { from: Math.max(0, newFrom - 1), to: Math.min(newLength, newTo + 1) };
   const root = tree.rootNode;
   const container = deepestSafeContainer(root, languageId, hull);
-  if (!container || container.namedChildCount <= 0) return undefined;
-  const count = container.namedChildCount;
-  const { lo, hi } = widenSiblingBounds(container, count, hull);
+  const cursor = container?.walk?.();
+  if (!container || !cursor) return undefined;
   const isRoot = container === root;
-  const leftChild = container.namedChild(lo);
-  const rightChild = container.namedChild(hi);
-  let from = lo > 0 && leftChild ? Math.min(hull.from, leftChild.startIndex) : (isRoot ? 0 : Math.min(hull.from, container.startIndex));
-  let to = hi + 1 < count && rightChild ? Math.max(hull.to, rightChild.endIndex) : (isRoot ? newLength : Math.max(hull.to, container.endIndex));
+  let window: TextSpan | undefined;
+  try {
+    window = widenSiblingBounds(cursor, hull, {
+      from: isRoot ? 0 : Math.min(hull.from, container.startIndex),
+      to: isRoot ? newLength : Math.max(hull.to, container.endIndex),
+    }, independentAttachments);
+  } finally {
+    cursor.delete();
+  }
+  if (!window) return undefined;
+  let { from, to } = window;
   if (change.source && change.source.length === newLength) {
     if (from > 0 && isSplitUnit(change.source, from)) from--;
     if (to > 0 && to < newLength && isSplitUnit(change.source, to)) to++;
@@ -275,7 +306,7 @@ export class ScopeHighlightSession {
     const previous = this.#current;
     const newLength = buffer.length;
     const local = this.#pack.localInvalidation && previous && change && !this.#hadError && !hasError
-      ? computeLocalWindow(tree, this.#languageId, previous.sourceLength, newLength, change)
+      ? computeLocalWindow(tree, this.#languageId, previous.sourceLength, newLength, change, this.#pack.independentAttachments)
       : undefined;
     if (local && previous) {
       const partial = this.#compat.highlightTree(

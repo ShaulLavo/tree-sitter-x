@@ -19,6 +19,18 @@ export interface TreeSitterNode {
   readonly hasError: boolean;
   readonly namedChildCount: number;
   namedChild(index: number): TreeSitterNode | null;
+  firstNamedChildForIndex?(index: number): TreeSitterNode | null;
+  walk?(): TreeSitterCursor;
+}
+
+export interface TreeSitterCursor {
+  readonly nodeIsNamed: boolean;
+  readonly nodeType: string;
+  readonly startIndex: number;
+  readonly endIndex: number;
+  gotoFirstChild(): boolean;
+  gotoNextSibling(): boolean;
+  delete(): void;
 }
 
 export interface TreeSitterTree {
@@ -79,12 +91,15 @@ export interface HighlightOptions {
   readonly limits?: ScopeLimits;
 }
 
+/** Use independent attachments only when query matches cannot depend on sibling comments or decorators outside a declaration. */
+export type LocalInvalidation = boolean | 'independent-attachments';
+
 export interface PackDefinition {
   readonly languageId: string;
   readonly rootScope: string;
   readonly scopeSuffix: string;
   readonly query: string;
-  readonly localInvalidation?: boolean;
+  readonly localInvalidation?: LocalInvalidation;
 }
 
 export interface ScopeResult {
