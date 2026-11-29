@@ -1,9 +1,11 @@
+import type { LocalInvalidation } from './types.ts';
+
 export interface BuiltinPackMetadata {
   readonly languageId: string;
   readonly rootScope: string;
   readonly scopeSuffix: string;
   readonly queryPaths: readonly string[];
-  readonly localInvalidation: boolean;
+  readonly localInvalidation: LocalInvalidation;
 }
 
 export const BUILTIN_PACKS: Readonly<Record<string, BuiltinPackMetadata>> = Object.freeze({
@@ -12,35 +14,35 @@ export const BUILTIN_PACKS: Readonly<Record<string, BuiltinPackMetadata>> = Obje
     rootScope: 'source.json',
     scopeSuffix: '.json',
     queryPaths: Object.freeze(['packs/json/json.scm']),
-    localInvalidation: true,
+    localInvalidation: 'independent-attachments',
   }),
   javascript: Object.freeze({
     languageId: 'javascript',
     rootScope: 'source.js',
     scopeSuffix: '.js',
     queryPaths: Object.freeze(['packs/shared/javascript-common.scm', 'packs/javascript/javascript.scm']),
-    localInvalidation: true,
+    localInvalidation: 'independent-attachments',
   }),
   jsx: Object.freeze({
     languageId: 'jsx',
     rootScope: 'source.js.jsx',
     scopeSuffix: '.js.jsx',
     queryPaths: Object.freeze(['packs/shared/javascript-common.scm', 'packs/jsx/jsx.scm']),
-    localInvalidation: true,
+    localInvalidation: 'independent-attachments',
   }),
   typescript: Object.freeze({
     languageId: 'typescript',
     rootScope: 'source.ts',
     scopeSuffix: '.ts',
     queryPaths: Object.freeze(['packs/shared/typescript-common.scm', 'packs/typescript/typescript.scm']),
-    localInvalidation: true,
+    localInvalidation: 'independent-attachments',
   }),
   tsx: Object.freeze({
     languageId: 'tsx',
     rootScope: 'source.tsx',
     scopeSuffix: '.tsx',
     queryPaths: Object.freeze(['packs/shared/typescript-common.scm', 'packs/tsx/tsx.scm']),
-    localInvalidation: true,
+    localInvalidation: 'independent-attachments',
   }),
   css: Object.freeze({
     languageId: 'css',

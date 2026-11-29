@@ -9,6 +9,8 @@ export declare class ScopePack {
     readonly rootScope: string;
     readonly scopeSuffix: string;
     readonly localInvalidation: boolean;
+    /** @internal */
+    readonly independentAttachments: boolean;
     readonly scopes: readonly string[];
     readonly patternCount: number;
     constructor(compat: ScopeCompat, pointer: number, language: TreeSitterLanguage, definition: PackDefinition, scopes: readonly string[], patternCount: number);

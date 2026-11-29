@@ -68,30 +68,50 @@ function nextNamedSibling(cursor: TreeSitterCursor): boolean {
   return false;
 }
 
-function widenRight(cursor: TreeSitterCursor, span: TextSpan, boundary: number): number {
+function isLeadingAttachment(type: string): boolean {
+  return type === 'decorator' || type === 'comment';
+}
+
+function endAfterSibling(cursor: TreeSitterCursor, boundary: number, independentAttachments: boolean): number {
+  let to = cursor.endIndex;
   while (nextNamedSibling(cursor)) {
-    if (cursor.startIndex <= span.to) continue;
-    const to = Math.max(span.to, cursor.endIndex);
-    return nextNamedSibling(cursor) ? to : boundary;
+    if (independentAttachments || cursor.nodeType !== 'comment') return to;
+    to = cursor.endIndex;
   }
   return boundary;
 }
 
-function widenSiblingBounds(cursor: TreeSitterCursor, span: TextSpan, boundary: TextSpan): TextSpan | undefined {
+function widenRight(cursor: TreeSitterCursor, span: TextSpan, boundary: number, independentAttachments: boolean): number {
+  while (nextNamedSibling(cursor)) {
+    if (cursor.startIndex <= span.to) continue;
+    if (!independentAttachments && isLeadingAttachment(cursor.nodeType)) continue;
+    return endAfterSibling(cursor, boundary, independentAttachments);
+  }
+  return boundary;
+}
+
+function widenSiblingBounds(
+  cursor: TreeSitterCursor,
+  span: TextSpan,
+  boundary: TextSpan,
+  independentAttachments: boolean,
+): TextSpan | undefined {
   if (!cursor.gotoFirstChild()) return undefined;
   if (!cursor.nodeIsNamed && !nextNamedSibling(cursor)) return undefined;
   let from = boundary.from;
   let previous = boundary.from;
   let first = true;
-  // The local packs scope standalone comments and decorators independently.
-  // Attached nodes inside a declaration stay together with that named sibling.
+  // Track the left boundary during the forward pass because a backward cursor
+  // step across a line can rescan all preceding siblings to recover its position.
   do {
     if (cursor.endIndex >= span.from) {
-      const to = widenRight(cursor, span, boundary.to);
+      const to = widenRight(cursor, span, boundary.to, independentAttachments);
       return { from: Math.min(span.from, previous), to };
     }
     from = previous;
-    previous = first ? boundary.from : cursor.startIndex;
+    if (!first && (independentAttachments || !isLeadingAttachment(cursor.nodeType))) {
+      previous = cursor.startIndex;
+    }
     first = false;
   } while (nextNamedSibling(cursor));
   return { from: Math.min(span.from, from), to: boundary.to };
@@ -133,6 +153,7 @@ function computeLocalWindow(
   oldLength: number,
   newLength: number,
   change: SessionChange,
+  independentAttachments: boolean,
 ): { readonly oldRange: TextSpan; readonly newRange: TextSpan } | undefined {
   if (!change.edits.length || !Array.isArray(change.changedRanges) || newLength === 0) return undefined;
   const edits = editHull(change.edits, oldLength, newLength);
@@ -157,7 +178,7 @@ function computeLocalWindow(
     window = widenSiblingBounds(cursor, hull, {
       from: isRoot ? 0 : Math.min(hull.from, container.startIndex),
       to: isRoot ? newLength : Math.max(hull.to, container.endIndex),
-    });
+    }, independentAttachments);
   } finally {
     cursor.delete();
   }
@@ -285,7 +306,7 @@ export class ScopeHighlightSession {
     const previous = this.#current;
     const newLength = buffer.length;
     const local = this.#pack.localInvalidation && previous && change && !this.#hadError && !hasError
-      ? computeLocalWindow(tree, this.#languageId, previous.sourceLength, newLength, change)
+      ? computeLocalWindow(tree, this.#languageId, previous.sourceLength, newLength, change, this.#pack.independentAttachments)
       : undefined;
     if (local && previous) {
       const partial = this.#compat.highlightTree(

@@ -557,6 +557,45 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     }
   }, 60_000);
 
+  it('invalidates an opted-in custom pack across comment siblings', async () => {
+    const { binding, compat } = await loadSdk();
+    const language = await loadLanguage(binding, 'typescript');
+    const pack = compat.compilePack(language, {
+      languageId: 'typescript',
+      rootScope: 'source.ts',
+      scopeSuffix: '.ts',
+      localInvalidation: true,
+      query: '((program (comment) @_lead . (comment) . (comment) . (lexical_declaration) @keyword.control)\n (#eq? @_lead "// tag"))',
+    });
+    const padding = 'const padding = 0;\n'.repeat(14);
+    const source = padding + '// tag\n// a\n// b\nconst target = 42;\n' + padding;
+    const buffer = new binding.TextBuffer(source);
+    const parser = new binding.Parser();
+    parser.setLanguage(language);
+    const tree = parser.parse(buffer);
+    if (!tree) throw new Error('Parse returned null');
+    const state: EditState = { source, tree };
+    const session = compat.createSession(pack);
+    try {
+      const before = session.update(tree, buffer);
+      expect(scopeAtOffset(before, source.indexOf('const target'))).toContain('keyword.control.ts');
+      const from = source.indexOf('tag');
+      const to = from + 3;
+      const changedRanges = applyTreeEdit(binding, parser, buffer, state, from, to, 'nope');
+      expect(changedRanges).toEqual([]);
+      const updated = session.update(state.tree, buffer, {
+        edits: [{ from, to, insertLength: 4 }], changedRanges, source: state.source,
+      });
+      expect(session.lastInvalidation?.mode).toBe('local-range');
+      assertSameScopes(updated, compat.highlightTree(pack, state.tree, buffer));
+    } finally {
+      state.tree.delete();
+      parser.delete();
+      buffer.delete();
+      pack.dispose();
+    }
+  });
+
   const decoratedClass = 'const before = 0;\n'.repeat(12) + `class Example {
   before = 0;
   /** Method docs. */

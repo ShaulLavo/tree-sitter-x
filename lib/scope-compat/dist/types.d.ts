@@ -21,6 +21,7 @@ export interface TreeSitterNode {
 }
 export interface TreeSitterCursor {
     readonly nodeIsNamed: boolean;
+    readonly nodeType: string;
     readonly startIndex: number;
     readonly endIndex: number;
     gotoFirstChild(): boolean;
@@ -78,12 +79,14 @@ export interface HighlightOptions {
     readonly window?: ScopeWindow;
     readonly limits?: ScopeLimits;
 }
+/** Use independent attachments only when query matches cannot depend on sibling comments or decorators outside a declaration. */
+export type LocalInvalidation = boolean | 'independent-attachments';
 export interface PackDefinition {
     readonly languageId: string;
     readonly rootScope: string;
     readonly scopeSuffix: string;
     readonly query: string;
-    readonly localInvalidation?: boolean;
+    readonly localInvalidation?: LocalInvalidation;
 }
 export interface ScopeResult {
     readonly sourceLength: number;
