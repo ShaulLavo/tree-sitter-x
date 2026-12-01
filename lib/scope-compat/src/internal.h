@@ -6,6 +6,10 @@
 #define SC_NONE SCOPE_COMPAT_NONE
 #define SC_DEFAULT_LIMIT (1u << 22)
 #define SC_NAME_LIMIT 256u
+#define SC_MAX_MISSING_SPANS 256u
+#define SC_MAX_MISSING_UNITS 32768u
+#define SC_DEFAULT_CAPTURE_BUDGET 65536u
+#define SC_DEFAULT_MAX_PATHS 65536u
 
 typedef struct { uint16_t *text; uint32_t length; } ScText;
 typedef struct {
@@ -75,20 +79,34 @@ typedef struct {
   ScInterval *items;
   uint32_t count, capacity;
   ScOrderPolicy order_policy;
+  uint32_t *missing_spans;
+  uint32_t missing_count, missing_units;
+  const uint16_t *window_units;
 } ScCollection;
+
+typedef struct {
+  const ScopeCompatSpan *spans;
+  uint32_t count;
+  ScCollection *discovery;
+} ScSource;
+
+typedef enum { SC_PRED_FALSE, SC_PRED_TRUE, SC_PRED_UNKNOWN } ScTruth;
+
+const uint16_t *sc_source_read(const ScSource *, uint32_t, uint32_t);
+ScTruth sc_predicate(const ScopeCompatPack *, const ScPredicate *, const TSQueryMatch *, const ScSource *);
 
 void sc_pack_error(ScopeCompatPack *, uint32_t, uint32_t, uint32_t, uint32_t, const char *, uint32_t);
 uint32_t sc_text_decode(const char *, uint32_t, ScText *);
-bool sc_predicate(const ScopeCompatPack *, const ScPredicate *, const TSQueryMatch *, const uint16_t *);
 bool sc_node_span(TSNode, uint32_t, ScCollection *);
-bool sc_gap_matches(const uint16_t *, uint32_t, uint32_t, ScText);
-bool sc_accept_match(const ScopeCompatPack *, const TSQueryMatch *, const uint16_t *, uint32_t, ScCollection *);
+ScTruth sc_gap_matches(const ScSource *, uint32_t, uint32_t, ScText);
+bool sc_accept_match(const ScopeCompatPack *, const TSQueryMatch *, const ScSource *, uint32_t, ScCollection *);
 #ifdef SCOPE_COMPAT_TESTING
 extern uint32_t sc_gap_source_reads;
 #endif
 bool sc_resolve_edge(ScEdge, uint32_t, uint32_t, uint32_t *, ScCollection *);
 bool sc_span_interval(const ScSpanSpec *, const TSQueryMatch *, uint32_t, uint32_t, ScCollection *, ScInterval *);
-ScCollection sc_collect(const ScopeCompatPack *, const TSTree *, const uint16_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+ScCollection sc_collect(const ScopeCompatPack *, const TSTree *, const ScopeCompatSpan *, uint32_t, uint32_t,
+                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 void sc_order(ScCollection *);
-void sc_compose(ScopeCompatResult *, ScCollection *, const uint16_t *, uint32_t, uint32_t);
+void sc_compose(ScopeCompatResult *, ScCollection *, const uint16_t *, uint32_t, uint32_t, uint32_t);
 #endif

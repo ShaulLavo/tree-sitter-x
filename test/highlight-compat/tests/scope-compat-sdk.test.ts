@@ -17,11 +17,13 @@ import {
   resolveZedPlusScopes,
 } from '../../../lib/scope-compat/dist/index.js';
 import type {
+  ScopeWindow,
   ScopeResult,
   StyledResult,
   VscodeThemeInput,
 } from '../../../lib/scope-compat/dist/index.js';
 import { checkComponent, componentPath, repositoryRoot } from '../src/native/component-inputs.ts';
+import { wave1ParserUrl } from '../src/native/wave1-assets.ts';
 import { themeModule } from '../src/oracles/assets.ts';
 import { rawDocument } from '../src/oracles/raw.ts';
 import { textmateEngine } from '../src/oracles/textmate.ts';
@@ -113,7 +115,7 @@ const cachedLanguages = new Map<string, Promise<PublicLanguage>>();
 function loadLanguage(binding: PublicBinding, languageId: string): Promise<PublicLanguage> {
   let pending = cachedLanguages.get(languageId);
   if (!pending) {
-    pending = readFile(parserUrl(languageId)).then(bytes => binding.Language.load(bytes));
+    pending = readFile(wave1ParserUrl(languageId) ?? parserUrl(languageId)).then(bytes => binding.Language.load(bytes));
     cachedLanguages.set(languageId, pending);
   }
   return pending;
@@ -272,6 +274,38 @@ function assertSameScopes(actual: ScopeResult, expected: ScopeResult): void {
   }
 }
 
+function assertWindowMatches(
+  actual: ScopeResult,
+  expected: ScopeResult,
+  themed: StyledResult,
+  fullThemed: StyledResult,
+): void {
+  for (let offset = actual.window.start; offset < actual.window.end; offset++) {
+    expect(scopeAtOffset(actual, offset), `scopes at offset ${offset}`).toEqual(scopeAtOffset(expected, offset));
+    expect(styleAtOffset(themed, offset), `style at offset ${offset}`).toEqual(styleAtOffset(fullThemed, offset));
+  }
+}
+
+const windowFixtures = {
+  css: '.foo { color: red; --size: 2rem; }\r\n',
+  go: 'package main\nfunc greet() string { return "hello" }\n',
+  html: '<p class="welcome">Hello <em>world</em>.</p>\n',
+  javascript: '// greeting\r\nconst value = `hello ${name}`;\r\n',
+  json: '{"a":12}',
+  jsx: 'const view = <div title="hello">{name}</div>;\n',
+  python: 'def greet(name):\n    return f"Hello {name}"\n',
+  rust: 'fn main() { println!("hi"); }\n',
+  shellscript: 'echo "hello ${USER}"\n',
+  toml: '[section]\nname = "Hello"\n',
+  tsx: 'const view = <div title="hello">{name}</div>;\n',
+  typescript: '\ufeff/** Docs */\r\nconst value: string = "a💡\rb\u2028c\u2029";\n',
+  yaml: 'props:\n  name: "Hello"\n  value: true\n',
+} satisfies Record<keyof typeof BUILTIN_PACKS, string>;
+
+function fixtureWindows(source: string): ScopeWindow[] {
+  return Array.from({ length: source.length }, (_, start) => ({ start, end: Math.min(source.length, start + 3) }));
+}
+
 function assertReferencedPathsOnly(result: ScopeResult): void {
   const referenced = new Set<number>([0]);
   for (let i = 2; i < result.segments.length; i += 3) referenced.add(result.segments[i]);
@@ -324,6 +358,186 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     expect(resolveLanguageAlias('py')).toBe('python');
     expect(resolveLanguageAlias('rs')).toBe('rust');
     expect(getBuiltinPack('yml')?.rootScope).toBe('source.yaml');
+  });
+
+  it.each(Object.entries(windowFixtures))('matches the full scope stacks and VS Code styles of %s', async (languageId, source) => {
+    const { binding, compat } = await loadSdk();
+    const before = compat.liveAllocations();
+    const pack = await loadPackFromDisk(compat, binding, languageId);
+    const parser = new binding.Parser();
+    parser.setLanguage(await loadLanguage(binding, languageId));
+    const buffer = new binding.TextBuffer(source);
+    const reference = parser.parse(buffer);
+    const tree = parser.parse(source);
+    if (!tree || !reference) throw new Error('Parse returned null');
+    const theme = compat.compileTheme(await themeModule('github-dark-default'));
+    try {
+      const expected = compat.highlightTree(pack, reference, buffer);
+      const fullThemed = theme.resolve(expected);
+      const windows = fixtureWindows(source);
+      if (languageId === 'json') windows.push({ start: 5, end: 7 });
+      for (const window of windows) {
+        const actual = compat.highlightTreeWindow(pack, tree, source.length, (a, b) => source.slice(a, b), { window });
+        assertWindowMatches(actual, expected, theme.resolve(actual), fullThemed);
+      }
+    } finally {
+      theme.dispose();
+      tree.delete();
+      reference.delete();
+      buffer.delete();
+      parser.delete();
+      pack.dispose();
+      compat.dispose();
+    }
+    expect(compat.liveAllocations()).toBe(before);
+  });
+
+  it('reads only the window and the prefix of a JSDoc comment that started offscreen', async () => {
+    const { binding, compat } = await loadSdk();
+    const before = compat.liveAllocations();
+    const pack = await loadPackFromDisk(compat, binding, 'typescript');
+    const parser = new binding.Parser();
+    parser.setLanguage(await loadLanguage(binding, 'typescript'));
+    const source = '/**\n' + 'comment\n'.repeat(12_000) + '*/\nconst answer = 42;\n';
+    const tree = parser.parse(source);
+    if (!tree) throw new Error('Parse returned null');
+    const read = vi.fn((a: number, b: number) => source.slice(a, b));
+    const window = { start: 80_000, end: 80_100 };
+    try {
+      const result = compat.highlightTreeWindow(pack, tree, source.length, read, { window });
+      expect(scopeAtOffset(result, window.start)).toContain('comment.block.documentation.ts');
+      expect(read.mock.calls).toEqual([[80_000, 80_101], [0, 3]]);
+    } finally {
+      tree.delete();
+      parser.delete();
+      pack.dispose();
+      compat.dispose();
+    }
+    expect(compat.liveAllocations()).toBe(before);
+  });
+
+  it('fills both sides of an overlapping predicate span without rereading the window', async () => {
+    const { binding, compat } = await loadSdk();
+    const before = compat.liveAllocations();
+    const language = await loadLanguage(binding, 'json');
+    const pack = compat.compilePack(language, {
+      languageId: 'json', rootScope: 'source.json', scopeSuffix: '.json',
+      query: '((number) @number (#text-class? @number "[0-9]" "[0-9]" "[0-9]"))',
+    });
+    const parser = new binding.Parser();
+    parser.setLanguage(language);
+    const source = '[12345]';
+    const tree = parser.parse(source);
+    if (!tree) throw new Error('Parse returned null');
+    const read = vi.fn((a: number, b: number) => source.slice(a, b));
+    try {
+      const result = compat.highlightTreeWindow(pack, tree, source.length, read, { window: { start: 3, end: 4 } });
+      expect(read.mock.calls).toEqual([[3, 5], [1, 3], [5, 6]]);
+      expect(scopeAtOffset(result, 3)).toContain('number.json');
+    } finally {
+      tree.delete();
+      parser.delete();
+      pack.dispose();
+      compat.dispose();
+    }
+    expect(compat.liveAllocations()).toBe(before);
+  });
+
+  it('discovers separate offscreen ranges for a source gap, quantified equality and character classes', async () => {
+    const { binding, compat } = await loadSdk();
+    const before = compat.liveAllocations();
+    const language = await loadLanguage(binding, 'json');
+    const pack = compat.compilePack(language, {
+      languageId: 'json', rootScope: 'source.json', scopeSuffix: '.json',
+      query: `
+        ((array "," @_left . (number) @_right .) @meta.gap (#source-gap? @_left @_right "\\n"))
+        ((document (array (number)+ @_item)) @meta.member (#any-eq? @_item "12")
+         (#text-class? @_item "[0-9]" "[0-9]"))
+      `,
+    });
+    const parser = new binding.Parser();
+    parser.setLanguage(language);
+    const source = '[12,\n34]';
+    const buffer = new binding.TextBuffer(source);
+    const tree = parser.parse(buffer);
+    if (!tree) throw new Error('Parse returned null');
+    const read = vi.fn((a: number, b: number) => source.slice(a, b));
+    try {
+      const window = { start: 0, end: 1 };
+      const expected = compat.highlightTree(pack, tree, buffer);
+      const actual = compat.highlightTreeWindow(pack, tree, source.length, read, { window });
+      expect(scopeAtOffset(actual, 0)).toEqual(scopeAtOffset(expected, 0));
+      expect(scopeAtOffset(actual, 0)).toEqual(expect.arrayContaining(['meta.gap.json', 'meta.member.json']));
+      expect(read.mock.calls).toEqual([[0, 2], [2, 3], [4, 7]]);
+    } finally {
+      tree.delete();
+      buffer.delete();
+      parser.delete();
+      pack.dispose();
+      compat.dispose();
+    }
+    expect(compat.liveAllocations()).toBe(before);
+  });
+
+  const callbackFailures = {
+    'read failed': () => { throw new Error('read failed'); },
+    'Deleted ScopePack': (pack: ReturnType<ScopeCompat['compilePack']>) => pack.dispose(),
+    'Deleted Tree': (_pack: ReturnType<ScopeCompat['compilePack']>, tree: PublicTree) => tree.delete(),
+    'Disposed ScopeCompat': (_pack: ReturnType<ScopeCompat['compilePack']>, _tree: PublicTree, compat: ScopeCompat) => compat.dispose(),
+  };
+
+  it.each(Object.entries(callbackFailures))('cleans up a second-pass callback that triggers %s', async (message, failRead) => {
+    const { binding, compat } = await loadSdk();
+    const before = compat.liveAllocations();
+    const pack = await loadPackFromDisk(compat, binding, 'typescript');
+    const parser = new binding.Parser();
+    parser.setLanguage(await loadLanguage(binding, 'typescript'));
+    const source = '/** comment */';
+    const tree = parser.parse(source);
+    if (!tree) throw new Error('Parse returned null');
+    const window = { start: 6, end: 9 };
+    const read = (a: number, b: number) => {
+      if (a === 0) failRead(pack, tree, compat);
+      return source.slice(a, b);
+    };
+    try {
+      expect(() => compat.highlightTreeWindow(pack, tree, source.length, read, { window })).toThrow(message);
+    } finally {
+      if (message !== 'Deleted Tree') tree.delete();
+      parser.delete();
+      pack.dispose();
+      compat.dispose();
+    }
+    expect(compat.liveAllocations()).toBe(before);
+  });
+
+  it('allows a reader to reenter the SDK and releases the cached scratch on disposal', async () => {
+    const { binding, compat } = await loadSdk();
+    const before = compat.liveAllocations();
+    const pack = await loadPackFromDisk(compat, binding, 'json');
+    const parser = new binding.Parser();
+    parser.setLanguage(await loadLanguage(binding, 'json'));
+    const source = '{"a":12}';
+    const tree = parser.parse(source);
+    if (!tree) throw new Error('Parse returned null');
+    const read = (a: number, b: number) => source.slice(a, b);
+    const window = { start: 5, end: 7 };
+    try {
+      const actual = compat.highlightTreeWindow(pack, tree, source.length, (a, b) => {
+        const other = compat.highlightTreeWindow(pack, tree, source.length, read, { window: { start: 0, end: 1 } });
+        expect(scopeAtOffset(other, 0)).toContain('punctuation.definition.structure.json');
+        return read(a, b);
+      }, { window });
+      expect(scopeAtOffset(actual, 5)).toContain('constant.numeric.json');
+      expect(() => compat.highlightTreeWindow(pack, tree, source.length, () => 'short', { window })).toThrow(RangeError);
+    } finally {
+      tree.delete();
+      parser.delete();
+      pack.dispose();
+    }
+    expect(compat.liveAllocations()).toBe(before + 1);
+    compat.dispose();
+    expect(compat.liveAllocations()).toBe(before);
   });
 
   it('reuses caller Tree and TextBuffer cast-free with zero extra parse and zero allocation leaks', async () => {
@@ -701,6 +915,11 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
       const winPrec = highlightTreeWithFallback(precQuery, precTree, precSource, { rootScope: 'source.ts', window: { start: 6, end: 9 } });
       expect(scopeAtOffset(winPrec, 6)).toEqual(scopeAtOffset(fullPrec, 6));
       expect(scopeAtOffset(winPrec, 6)).toEqual(['source.ts', 'string.quoted', 'variable.other.readwrite']);
+      const readSlice = vi.fn((a: number, b: number) => precSource.slice(a, b));
+      const reader = { length: precSource.length, readSlice };
+      const windowed = highlightTreeWithFallback(precQuery, precTree, reader, { rootScope: 'source.ts', window: winPrec.window });
+      assertSameScopes(windowed, winPrec);
+      expect(readSlice.mock.calls).toEqual([[6, 10]]);
 
       expect(() => highlightTreeWithFallback(query, tree, source, {
         rootScope: 'source.ts',

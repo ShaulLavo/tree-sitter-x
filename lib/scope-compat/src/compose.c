@@ -11,8 +11,8 @@ static int node_span_order(TSNode a, TSNode b) {
 
 static int interval_order(const void *left, const void *right) {
   const ScInterval *a = left, *b = right;
-  int order = compare_u32(a->from, b->from);
-  if (!order) order = compare_u32(b->to, a->to);
+  int order = compare_u32(a->logical_from, b->logical_from);
+  if (!order) order = compare_u32(b->logical_to, a->logical_to);
   if (!order) order = compare_u32(a->kind, b->kind);
   if (!order && a->kind == SC_NODE_INTERVAL && b->kind == SC_NODE_INTERVAL) order = node_span_order(a->node, b->node);
   if (!order) order = compare_u32(a->nest, b->nest);
@@ -56,7 +56,8 @@ static void legacy_order(ScCollection *c) {
   uint32_t first = 0;
   while (first < c->count) {
     uint32_t end = first + 1;
-    while (end < c->count && c->items[end].from == c->items[first].from && c->items[end].to == c->items[first].to) ++end;
+    while (end < c->count && c->items[end].logical_from == c->items[first].logical_from &&
+           c->items[end].logical_to == c->items[first].logical_to) ++end;
     order_group(c, first, end);
     first = end;
   }
@@ -95,6 +96,8 @@ typedef struct { uint32_t position, interval; bool start; } Event;
 typedef struct {
   uint32_t *paths, count, capacity;
   uint32_t *slots, slot_capacity;
+  uint32_t limit;
+  bool limit_reached;
 } Paths;
 
 static uint32_t hash(uint32_t parent, uint32_t scope) { return (parent * 0x9e3779b1u) ^ (scope * 0x85ebca6bu); }
@@ -117,17 +120,23 @@ static bool grow_slots(Paths *p) {
 }
 
 static uint32_t intern(Paths *p, uint32_t parent, uint32_t scope) {
-  if (!grow_slots(p)) return SC_NONE;
+  if (!p->slot_capacity && !grow_slots(p)) return SC_NONE;
   uint32_t slot = hash(parent, scope) & (p->slot_capacity - 1);
   while (p->slots[slot]) {
     uint32_t id = p->slots[slot];
     if (p->paths[id * 2] == parent && p->paths[id * 2 + 1] == scope) return id;
     slot = (slot + 1) & (p->slot_capacity - 1);
   }
+  if (p->limit && p->count >= p->limit) {
+    p->limit_reached = true; return SC_NONE;
+  }
+  uint32_t old_capacity = p->slot_capacity;
+  if (!grow_slots(p)) return SC_NONE;
   if (p->count >= UINT32_MAX / 2 || !sc_grow((void **)&p->paths, &p->capacity, (p->count + 1) * 2, sizeof *p->paths)) return SC_NONE;
   uint32_t id = p->count++;
   p->paths[id * 2] = parent; p->paths[id * 2 + 1] = scope;
-  p->slots[slot] = id;
+  if (p->slot_capacity == old_capacity) p->slots[slot] = id;
+  else insert_slot(p, id);
   return id;
 }
 
@@ -145,6 +154,10 @@ static bool event_push(Event **events, uint32_t *count, uint32_t *capacity, Even
   return true;
 }
 
+static bool line_terminator(const uint16_t *units, uint32_t index, uint32_t length) {
+  return units[index] == '\n' || (units[index] == '\r' && index + 1 < length && units[index + 1] == '\n');
+}
+
 static bool events_build(Event **events, uint32_t *count, uint32_t *capacity,
                           const ScCollection *c, const uint16_t *source, uint32_t length, uint32_t ws, uint32_t we) {
   if (!event_push(events, count, capacity, (Event){ws, SC_NONE, false}) ||
@@ -155,7 +168,7 @@ static bool events_build(Event **events, uint32_t *count, uint32_t *capacity,
         !event_push(events, count, capacity, (Event){c->items[i].to, i, false})) return false;
   }
   for (uint32_t i = ws; i < we; ++i) {
-    if (source[i] != '\n' && !(source[i] == '\r' && i + 1 < length && source[i + 1] == '\n')) continue;
+    if (!line_terminator(source, i - ws, length - ws)) continue;
     if (!event_push(events, count, capacity, (Event){i, SC_NONE, false}) ||
         !event_push(events, count, capacity, (Event){i + 1, SC_NONE, false})) return false;
   }
@@ -193,11 +206,12 @@ static bool segment_push(ScopeCompatResult *r, uint32_t **segments, uint32_t *ca
   return true;
 }
 
-void sc_compose(ScopeCompatResult *r, ScCollection *c, const uint16_t *source, uint32_t length, uint32_t limit) {
+void sc_compose(ScopeCompatResult *r, ScCollection *c, const uint16_t *source, uint32_t length,
+                uint32_t limit, uint32_t path_limit) {
   Event *events = NULL;
   uint32_t event_count = 0, event_capacity = 0, segment_capacity = 0, active_count = 0;
   uint32_t *segments = NULL, *active = sc_alloc(c->count, sizeof *active);
-  Paths paths = {0};
+  Paths paths = {.limit = path_limit};
   r->status = SCOPE_COMPAT_NO_MEMORY;
   if (!active || !sc_grow((void **)&paths.paths, &paths.capacity, 2, sizeof *paths.paths)) goto done;
   paths.paths[0] = paths.paths[1] = SC_NONE; paths.count = 1;
@@ -207,12 +221,17 @@ void sc_compose(ScopeCompatResult *r, ScCollection *c, const uint16_t *source, u
     active_event(events[i], active, &active_count);
     uint32_t from = events[i].position, to = i + 1 < event_count ? events[i + 1].position : from;
     if (from == to) continue;
-    bool terminator = source[from] == '\n' || (source[from] == '\r' && from + 1 < length && source[from + 1] == '\n');
+    bool terminator = line_terminator(source, from - r->window_start, length - r->window_start);
     uint32_t path = path_for(&paths, c, active, active_count, terminator);
     if (path == SC_NONE || !segment_push(r, &segments, &segment_capacity, from, to, path, limit ? limit : SC_DEFAULT_LIMIT)) goto done;
   }
   r->status = SCOPE_COMPAT_OK; r->segments = segments; r->paths = paths.paths; r->path_count = paths.count;
   segments = NULL; paths.paths = NULL;
 done:
+  if (paths.limit_reached) {
+    r->status = SCOPE_COMPAT_BUDGET;
+    r->detail = SCOPE_COMPAT_DETAIL_PATH_LIMIT;
+    r->detail_value = path_limit;
+  }
   sc_free(segments); sc_free(paths.paths); sc_free(paths.slots); sc_free(events); sc_free(active);
 }
