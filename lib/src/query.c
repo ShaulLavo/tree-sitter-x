@@ -592,7 +592,7 @@ static uint32_t capture_list_pool_acquire(CaptureListPool *self) {
   if (self->free_id_stack.size > 0) {
     uint32_t id = array_pop(&self->free_id_stack);
     array_clear(array_get(&self->list, id));
-    if (self->chunk_cursors.size > 0) capture_list_pool_clear_chunk_cursor(self, id);
+    capture_list_pool_clear_chunk_cursor(self, id);
     return id;
   }
 
@@ -613,7 +613,7 @@ static void capture_list_pool_release(CaptureListPool *self, uint32_t id) {
   CaptureList *list = array_get(&self->list, id);
   if (list->size == UINT32_MAX) return; // Guard against releasing a list twice
   list->size = UINT32_MAX;
-  if (self->chunk_cursors.size > 0) capture_list_pool_clear_chunk_cursor(self, id);
+  capture_list_pool_clear_chunk_cursor(self, id);
   array_push(&self->free_id_stack, id);
 }
 
@@ -644,6 +644,23 @@ static uint32_t capture_list_pool_freeze_chunk(CaptureListPool *self, uint32_t l
   cursor->chunk_id = chunk_id;
   cursor->chunk_len = list->size;
   return chunk_id;
+}
+
+static void capture_list_pool_share_chunk(
+  CaptureListPool *self,
+  uint32_t src_list_id,
+  uint32_t dst_list_id,
+  uint32_t len
+) {
+  uint32_t shared_chunk_id = capture_list_pool_freeze_chunk(self, src_list_id);
+  CaptureChunkCursor *copy_cursor = capture_list_pool_ensure_chunk_cursor(self, dst_list_id);
+  if (shared_chunk_id != 0) {
+    array_get(&self->chunks, shared_chunk_id - 1)->ref_count++;
+  }
+  *copy_cursor = (CaptureChunkCursor) {
+    .chunk_id = shared_chunk_id,
+    .chunk_len = len,
+  };
 }
 
 /********************
@@ -4496,9 +4513,7 @@ static CaptureList *ts_query_cursor__prepare_to_capture(
           state->capture_list_id
         );
         array_clear(list);
-        if (self->capture_list_pool.chunk_cursors.size > 0) {
-          capture_list_pool_clear_chunk_cursor(&self->capture_list_pool, state->capture_list_id);
-        }
+        capture_list_pool_clear_chunk_cursor(&self->capture_list_pool, state->capture_list_id);
         return list;
       } else {
         LOG("  ran out of capture lists");
@@ -4561,21 +4576,12 @@ static QueryState *ts_query_cursor__copy_state(
       self->track_capture_chunks &&
       ts_query_cursor__pattern_has_predicates(self, state->pattern_index)
     ) {
-      uint32_t shared_chunk_id = capture_list_pool_freeze_chunk(
+      capture_list_pool_share_chunk(
         &self->capture_list_pool,
-        state->capture_list_id
+        state->capture_list_id,
+        copy.capture_list_id,
+        old_captures->size
       );
-      CaptureChunkCursor *copy_cursor = capture_list_pool_ensure_chunk_cursor(
-        &self->capture_list_pool,
-        copy.capture_list_id
-      );
-      if (shared_chunk_id != 0) {
-        array_get(&self->capture_list_pool.chunks, shared_chunk_id - 1)->ref_count++;
-      }
-      *copy_cursor = (CaptureChunkCursor) {
-        .chunk_id = shared_chunk_id,
-        .chunk_len = old_captures->size,
-      };
     }
   }
 

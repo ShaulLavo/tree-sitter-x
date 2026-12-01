@@ -307,6 +307,23 @@ function readNodeFromHeap(heap32: Int32Array, word: number, tree: Tree): Node {
   });
 }
 
+function decodeCaptureChunk(
+  heap32: Int32Array,
+  word: number,
+  deltaCount: number,
+  captureNames: string[],
+  tree: Tree,
+): CaptureItem[] {
+  const items = new Array<CaptureItem>(deltaCount);
+  for (let j = 0; j < deltaCount; j++) {
+    const captureNameId = heap32[word];
+    const capturedNode = readNodeFromHeap(heap32, word + 1, tree);
+    items[j] = { name: captureNames[captureNameId], node: capturedNode };
+    word += 6;
+  }
+  return items;
+}
+
 function materializeCaptureNode(item: CaptureItem): Node {
   if (!item.emitted) {
     item.emitted = true;
@@ -1346,14 +1363,8 @@ export class Query {
         const chunkId = heap32[word + 1];
         const parentId = heap32[word + 2];
         const deltaCount = heap32[word + 3];
-        word += 4;
-        const items = new Array<CaptureItem>(deltaCount);
-        for (let j = 0; j < deltaCount; j++) {
-          const captureNameId = heap32[word];
-          const capturedNode = readNodeFromHeap(heap32, word + 1, tree);
-          items[j] = { name: captureNames[captureNameId], node: capturedNode };
-          word += 6;
-        }
+        const items = decodeCaptureChunk(heap32, word + 4, deltaCount, captureNames, tree);
+        word += 4 + deltaCount * 6;
         const parent = parentId === 0 ? null : chunks[parentId]!;
         chunks[chunkId] = createCaptureChunk(parent, items);
         continue;

@@ -54,6 +54,16 @@ interface CompactPacketStats {
   readonly chainedChunkCount: number;
   readonly chunkCaptureCount: number;
   readonly emitCount: number;
+  readonly maxChunkId: number;
+}
+
+function recordChunkHeader(definedChunks: Set<number>, chunkId: number, parentId: number): number {
+  expect(definedChunks.has(chunkId)).toBe(false);
+  definedChunks.add(chunkId);
+  if (parentId === 0) return 0;
+  // Strict define-before-reference invariant.
+  expect(definedChunks.has(parentId)).toBe(true);
+  return 1;
 }
 
 function scanCompactPacket(heapU32: Uint32Array, startAddress: number, totalWords: number): CompactPacketStats {
@@ -64,6 +74,7 @@ function scanCompactPacket(heapU32: Uint32Array, startAddress: number, totalWord
   let chainedChunkCount = 0;
   let chunkCaptureCount = 0;
   let emitCount = 0;
+  let maxChunkId = 0;
   const definedChunks = new Set<number>();
 
   while (word < endWord) {
@@ -77,13 +88,8 @@ function scanCompactPacket(heapU32: Uint32Array, startAddress: number, totalWord
       const chunkId = heapU32[word + 1];
       const parentId = heapU32[word + 2];
       const deltaCount = heapU32[word + 3];
-      expect(definedChunks.has(chunkId)).toBe(false);
-      if (parentId !== 0) {
-        // Strict define-before-reference invariant.
-        expect(definedChunks.has(parentId)).toBe(true);
-        chainedChunkCount++;
-      }
-      definedChunks.add(chunkId);
+      chainedChunkCount += recordChunkHeader(definedChunks, chunkId, parentId);
+      if (chunkId > maxChunkId) maxChunkId = chunkId;
       chunkCount++;
       chunkCaptureCount += deltaCount;
       word += 4 + deltaCount * 6;
@@ -99,7 +105,7 @@ function scanCompactPacket(heapU32: Uint32Array, startAddress: number, totalWord
     throw new Error(`Unexpected tag ${tag}`);
   }
   expect(word).toBe(endWord);
-  return { totalWords, singleCount, chunkCount, chainedChunkCount, chunkCaptureCount, emitCount };
+  return { totalWords, singleCount, chunkCount, chainedChunkCount, chunkCaptureCount, emitCount, maxChunkId };
 }
 
 function allocatePredicateMask(patternCount: number): [number, number] {
@@ -261,12 +267,24 @@ describe('compact linear query capture serialization (S15)', () => {
     expect(caps).toHaveLength(201);
     expect(caps[200].name).toBe('str');
 
-    // Repeated dead-branch blocks emit 0 bytes and reclaim fork chunk slots without growing memory.
+    // Repeated dead-branch blocks emit 0 bytes and reclaim fork chunk IDs for later live blocks.
     const deadBlock = `{ ${Array.from({ length: 40 }, (_, i) => `x${i};`).join(' ')} true; }`;
+    const liveBlock = `{ ${Array.from({ length: 20 }, (_, i) => `x${i};`).join(' ')} "ok"; }`;
     const deadTree = parseJs(Array.from({ length: 50 }, () => deadBlock).join('\n'));
     const deadStats = inspectCompactPacket(q, deadTree, 1);
     expect(deadStats.totalWords).toBe(0);
     expect(q.captures(deadTree.rootNode)).toEqual([]);
+
+    const shortRunTree = parseJs(`${Array.from({ length: 2 }, () => deadBlock).join('\n')}\n${liveBlock}`);
+    const longRunTree = parseJs(`${Array.from({ length: 80 }, () => deadBlock).join('\n')}\n${liveBlock}`);
+    const shortStats = inspectCompactPacket(q, shortRunTree, 1);
+    const longStats = inspectCompactPacket(q, longRunTree, 1);
+    expect(shortStats.emitCount).toBe(21);
+    expect(longStats.emitCount).toBe(21);
+    expect(longStats.maxChunkId).toBeGreaterThan(0);
+    expect(longStats.maxChunkId).toBe(shortStats.maxChunkId);
+    // 80 dead blocks × 40 statements = 3,200 dead forks, yet chunk IDs stay bounded to one block.
+    expect(longStats.maxChunkId).toBeLessThanOrEqual(41);
   });
 
   it('shares prefixes in Wasm while returning independent mutable Node wrappers across branches', () => {
