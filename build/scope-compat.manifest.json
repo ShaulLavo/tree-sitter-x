@@ -1,10 +1,10 @@
 {
   "abi": 1,
   "wasm": {
-    "sha256": "94efc88752468b1f5246c449b10f05c61dd6e10b05d5c471f3f37d1350b407c8",
-    "size": 38537
+    "sha256": "e3b18a4d2bdb15cc03261b198cd1a55b6ca10367853a2f7cc5d21763b59303a2",
+    "size": 40653
   },
-  "compiler": "clang version 23.1.0-wasi-sdk (https://github.com/llvm/llvm-project 895aa2c896ada719451be2e3673c83da8ddf1141)\nTarget: wasm32-unknown-wasip1\nThread model: posix\nInstalledDir: /home/shaul/.cache/tree-sitter/wasi-sdk/bin\nConfiguration file: /home/shaul/.cache/tree-sitter/wasi-sdk/bin/clang.cfg\n",
+  "compiler": "clang version 23.1.0-wasi-sdk (https://github.com/llvm/llvm-project 895aa2c896ada719451be2e3673c83da8ddf1141)\nTarget: wasm32-unknown-wasip1\nThread model: posix\nInstalledDir: /work/cache/tree-sitter/wasi-sdk/bin\nConfiguration file: /work/cache/tree-sitter/wasi-sdk/bin/clang.cfg\n",
   "flags": [
     "--target=wasm32-wasip1",
     "-O2",
@@ -105,7 +105,7 @@
     },
     {
       "path": "lib/scope-compat/include/scope_compat.h",
-      "sha256": "2f501ecba5ea802a37b8c1c6a1838afe81932dcb6b8d703dc7c5d2464db0b255"
+      "sha256": "6a6a71475f772fe6acee869ec2288fb34755947fb14ce97f921180b19bd0cacb"
     },
     {
       "path": "lib/scope-compat/include/scope_compat_theme.h",
@@ -121,19 +121,19 @@
     },
     {
       "path": "lib/scope-compat/src/collect.c",
-      "sha256": "7043a966d94c7d2c39cdbf4527be5a1b9fa13bb7d28667c6317f224fb883aef3"
+      "sha256": "37f0a1443815fac4fb6ce91532481a46122154bdac9ba46e8b2100a76a0081a4"
     },
     {
       "path": "lib/scope-compat/src/compose.c",
-      "sha256": "5d3e2b5d265beacd82bd407393b07af8ae134d46a0f5a9ecc6f56959defdeddf"
+      "sha256": "db755a3055b936fa0bf8a4be2e79858e650d3bfa75849b898536a0678047c3c3"
     },
     {
       "path": "lib/scope-compat/src/exports.c",
-      "sha256": "1a67164bb627c7d62debdea8cee4e19cdc808973d330fe3e0131b10fc104b9ea"
+      "sha256": "24dc98eaabe87f75dde7c57aa3a03a1abf4e830c310cf7de21429d8951f1c6c0"
     },
     {
       "path": "lib/scope-compat/src/internal.h",
-      "sha256": "f976eab8687109c3ac478746f291c5055a8e6b35c9b7f91b3973466d176012c7"
+      "sha256": "43df90bd1d8053a9d01aae3a72a23219431c9a6dde71f9f3dc46f13384e998ac"
     },
     {
       "path": "lib/scope-compat/src/pack.c",
@@ -141,7 +141,7 @@
     },
     {
       "path": "lib/scope-compat/src/predicate.c",
-      "sha256": "44feeea448aa432fdeb3f7bf779a9e94355677b2dabceeb01ddf519884b816f0"
+      "sha256": "3df3f8796839f380d68fd0d72c44fb707bcf4316b62f0de0f0f3b0489d3a85ad"
     },
     {
       "path": "lib/scope-compat/src/theme.c",
