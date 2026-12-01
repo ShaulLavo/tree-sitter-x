@@ -1,5 +1,6 @@
 #include "array.h"
 #include "point.h"
+#include "query_capture_chunks.h"
 
 #include <tree_sitter/api.h>
 
@@ -1409,6 +1410,51 @@ void ts_query_capture_ranges_wasm(
   TRANSFER_BUFFER[2] = (const void *)(did_exceed_match_limit);
 }
 
+static const uint32_t CAPTURE_PACKET_TAG_SINGLE = 0;
+static const uint32_t CAPTURE_PACKET_TAG_CHUNK = 1;
+static const uint32_t CAPTURE_PACKET_TAG_EMIT = 2;
+
+typedef Array(uint32_t) CaptureChunkStack;
+typedef Array(const void *) CapturePacketBuffer;
+
+static void emit_capture_chunk_chain(
+  TSQueryCursor *cursor,
+  uint32_t chunk_id,
+  const TSQueryCapture *captures,
+  CaptureChunkStack *stack,
+  CapturePacketBuffer *result
+) {
+  array_clear(stack);
+  uint32_t cur = chunk_id;
+  while (cur != 0 && !ts_query_cursor_capture_chunk_is_emitted(cursor, cur)) {
+    array_push(stack, cur);
+    TSQueryCaptureChunk chunk;
+    if (!ts_query_cursor_get_capture_chunk(cursor, cur, &chunk)) break;
+    cur = chunk.parent_id;
+  }
+
+  for (uint32_t s = stack->size; s > 0; s--) {
+    uint32_t id = *array_get(stack, s - 1);
+    TSQueryCaptureChunk chunk;
+    if (!ts_query_cursor_get_capture_chunk(cursor, id, &chunk)) continue;
+    ts_query_cursor_mark_capture_chunk_emitted(cursor, id);
+
+    uint32_t delta_count = chunk.total_len - chunk.base_len;
+    uint32_t index = result->size;
+    array_grow_by(result, 4 + (SIZE_OF_CAPTURE * delta_count));
+    result->contents[index++] = (const void *)CAPTURE_PACKET_TAG_CHUNK;
+    result->contents[index++] = (const void *)id;
+    result->contents[index++] = (const void *)chunk.parent_id;
+    result->contents[index++] = (const void *)delta_count;
+    for (uint32_t i = chunk.base_len; i < chunk.total_len; i++) {
+      const TSQueryCapture *capture = &captures[i];
+      result->contents[index++] = (const void *)capture->index;
+      marshal_node(result->contents + index, capture->node);
+      index += SIZE_OF_NODE;
+    }
+  }
+}
+
 void ts_query_captures_wasm(
   const TSQuery *self,
   const TSTree *tree,
@@ -1427,41 +1473,70 @@ void ts_query_captures_wasm(
   uint32_t match_limit,
   uint32_t max_start_depth
 ) {
+  const uint32_t *predicate_mask = (const uint32_t *)TRANSFER_BUFFER[SIZE_OF_NODE + 1];
+  uint32_t predicate_mask_words = (uint32_t)(uintptr_t)TRANSFER_BUFFER[SIZE_OF_NODE + 2];
+
   exec_query_cursor(
     self, tree,
     start_row, start_column, end_row, end_column, start_index, end_index,
     start_containing_row, start_containing_column, end_containing_row, end_containing_column,
     start_containing_index, end_containing_index, match_limit, max_start_depth
   );
+  ts_query_cursor_enable_capture_chunks(
+    scratch_query_cursor,
+    predicate_mask,
+    predicate_mask_words
+  );
 
-  unsigned index = 0;
-  unsigned capture_count = 0;
-  Array(const void *) result = array_new();
+  CapturePacketBuffer result = array_new();
+  CaptureChunkStack chunk_stack = array_new();
 
   TSQueryMatch match;
   uint32_t capture_index;
-  while (ts_query_cursor_next_capture(
+  uint32_t chunk_id;
+  bool has_predicates;
+  while (ts_query_cursor_next_capture_chunked(
     scratch_query_cursor,
     &match,
-    &capture_index
+    &capture_index,
+    &chunk_id,
+    &has_predicates
   )) {
-    capture_count++;
-
-    array_grow_by(&result, 3 + (SIZE_OF_CAPTURE * match.capture_count));
-    result.contents[index++] = (const void *)(uint32_t)match.pattern_index;
-    result.contents[index++] = (const void *)(uint32_t)match.capture_count;
-    result.contents[index++] = (const void *)capture_index;
-    for (unsigned i = 0; i < match.capture_count; i++) {
-      const TSQueryCapture *capture = &match.captures[i];
+    if (!has_predicates) {
+      const TSQueryCapture *capture = &match.captures[capture_index];
+      uint32_t index = result.size;
+      array_grow_by(&result, 2 + SIZE_OF_CAPTURE);
+      result.contents[index++] = (const void *)CAPTURE_PACKET_TAG_SINGLE;
+      result.contents[index++] = (const void *)(uint32_t)match.pattern_index;
       result.contents[index++] = (const void *)capture->index;
       marshal_node(result.contents + index, capture->node);
-      index += SIZE_OF_NODE;
+      continue;
     }
+
+    if (!ts_query_cursor_capture_chunk_is_emitted(scratch_query_cursor, chunk_id)) {
+      emit_capture_chunk_chain(
+        scratch_query_cursor,
+        chunk_id,
+        match.captures,
+        &chunk_stack,
+        &result
+      );
+    }
+
+    uint32_t index = result.size;
+    array_grow_by(&result, 4);
+    result.contents[index++] = (const void *)CAPTURE_PACKET_TAG_EMIT;
+    result.contents[index++] = (const void *)chunk_id;
+    result.contents[index++] = (const void *)(uint32_t)match.pattern_index;
+    result.contents[index++] = (const void *)capture_index;
   }
+
+  array_delete(&chunk_stack);
+  ts_query_cursor_disable_capture_chunks(scratch_query_cursor);
 
   bool did_exceed_match_limit =
     ts_query_cursor_did_exceed_match_limit(scratch_query_cursor);
-  TRANSFER_BUFFER[0] = (const void *)(capture_count);
+  TRANSFER_BUFFER[0] = (const void *)result.size;
   TRANSFER_BUFFER[1] = (const void *)result.contents;
   TRANSFER_BUFFER[2] = (const void *)(did_exceed_match_limit);
 }
