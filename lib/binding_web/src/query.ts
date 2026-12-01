@@ -201,6 +201,7 @@ const isStringStep = (step: PredicateStep): step is Extract<PredicateStep, { typ
 interface CaptureItem {
   readonly name: string;
   readonly node: Node;
+  emitted?: boolean;
 }
 
 type CaptureSegments = readonly (readonly CaptureItem[])[];
@@ -225,9 +226,7 @@ interface CaptureChunk {
   readonly baseLen: number;
   readonly totalLen: number;
   readonly items: readonly CaptureItem[];
-  evalPattern: number;
-  evalResult: boolean;
-  evalCache: Map<number, boolean> | null;
+  evalResult: boolean | undefined;
 }
 
 function createCaptureChunk(parent: CaptureChunk | null, items: readonly CaptureItem[]): CaptureChunk {
@@ -248,9 +247,7 @@ function createCaptureChunk(parent: CaptureChunk | null, items: readonly Capture
     baseLen,
     totalLen: baseLen + items.length,
     items,
-    evalPattern: -1,
-    evalResult: false,
-    evalCache: null,
+    evalResult: undefined,
   };
 }
 
@@ -281,15 +278,12 @@ function collectChunkSegments(
 
 function evaluateChunkPredicates(
   chunk: CaptureChunk,
-  patternIndex: number,
   predicates: readonly TextPredicate[],
   readText: (node: Node) => string,
   chunkStack: CaptureChunk[],
   segments: (readonly CaptureItem[])[],
 ): boolean {
-  if (chunk.evalPattern === patternIndex) return chunk.evalResult;
-  const cached = chunk.evalCache?.get(patternIndex);
-  if (cached !== undefined) return cached;
+  if (chunk.evalResult !== undefined) return chunk.evalResult;
 
   collectChunkSegments(chunk, chunkStack, segments);
   let accepted = true;
@@ -299,13 +293,7 @@ function evaluateChunkPredicates(
       break;
     }
   }
-  if (chunk.evalPattern === -1) {
-    chunk.evalPattern = patternIndex;
-    chunk.evalResult = accepted;
-  } else {
-    chunk.evalCache ??= new Map();
-    chunk.evalCache.set(patternIndex, accepted);
-  }
+  chunk.evalResult = accepted;
   return accepted;
 }
 
@@ -316,6 +304,21 @@ function readNodeFromHeap(heap32: Int32Array, word: number, tree: Tree): Node {
     startIndex: heap32[word + 1],
     startPosition: { row: heap32[word + 2], column: heap32[word + 3] },
     other: heap32[word + 4],
+  });
+}
+
+function materializeCaptureNode(item: CaptureItem): Node {
+  if (!item.emitted) {
+    item.emitted = true;
+    return item.node;
+  }
+  const src = item.node;
+  return new Node(INTERNAL, {
+    id: src.id,
+    tree: src.tree,
+    startIndex: src.startIndex,
+    startPosition: { row: src.startPosition.row, column: src.startPosition.column },
+    other: (src as unknown as { 0: number })[0],
   });
 }
 
@@ -350,6 +353,7 @@ function acceptsRangeMatch(
   captureNames: string[],
   scratchPool: RangeScratchEntry[],
   scratch: QueryCapture[],
+  singleSegment: [readonly CaptureItem[]],
   readRangeText: (node: Node) => string,
 ): boolean {
   ensureRangeScratchPool(scratchPool, captureCount);
@@ -369,9 +373,9 @@ function acceptsRangeMatch(
     scratch[j] = capture;
     pWord += 6;
   }
-  const segments: CaptureSegments = [scratch];
+  singleSegment[0] = scratch;
   for (const predicate of predicates) {
-    if (!predicate(segments, readRangeText)) return false;
+    if (!predicate(singleSegment, readRangeText)) return false;
   }
   return true;
 }
@@ -1001,6 +1005,9 @@ export class Query {
     const patternCount = this.textPredicates.length;
     const words = (patternCount + 31) >>> 5;
     const address = C._malloc(words * 4) >>> 0;
+    if (address === 0) {
+      throw new Error('Failed to allocate query predicate mask');
+    }
     const heapU32 = C.HEAPU32;
     const baseWord = address >>> 2;
     for (let w = 0; w < words; w++) heapU32[baseWord + w] = 0;
@@ -1016,12 +1023,12 @@ export class Query {
 
   /** Delete the query, freeing its resources. */
   delete(): void {
+    C._ts_query_delete(this[0]);
     if (this.finalizerToken.maskAddress !== 0) {
       C._free(this.finalizerToken.maskAddress);
       this.finalizerToken.maskAddress = 0;
       this.predicateMaskWords = 0;
     }
-    C._ts_query_delete(this[0]);
     finalizer?.unregister(this);
     this[0] = 0;
   }
@@ -1058,6 +1065,7 @@ export class Query {
   private readMatches(node: Node, rawCount: number, startAddress: number): QueryMatch[] {
     const result = new Array<QueryMatch>(rawCount);
     const readText = createQueryTextReader();
+    const singleSegment: [readonly CaptureItem[]] = [[]];
     const captureNames = this.captureNames;
     const tree = node.tree;
     let heap32 = C.HEAP32;
@@ -1083,8 +1091,8 @@ export class Query {
       }
 
       const predicates = this.textPredicates[patternIndex];
-      const segments: CaptureSegments = [captures];
-      if (predicates.length === 0 || predicates.every((p) => p(segments, readText))) {
+      singleSegment[0] = captures;
+      if (predicates.length === 0 || predicates.every((p) => p(singleSegment, readText))) {
         if (predicates.length > 0) heap32 = C.HEAP32;
         result[filteredCount++] = {
           patternIndex,
@@ -1125,6 +1133,7 @@ export class Query {
     const result: QueryCaptureRange[] = [];
     const scratch: QueryCapture[] = [];
     const scratchPool: RangeScratchEntry[] = [];
+    const singleSegment: [readonly CaptureItem[]] = [scratch];
     const captureNames = this.captureNames;
     const tree = node.tree;
     let texts: Map<number, string> | null = null;
@@ -1158,6 +1167,7 @@ export class Query {
           captureNames,
           scratchPool,
           scratch,
+          singleSegment,
           readRangeText,
         );
         heapU32 = C.HEAPU32;
@@ -1238,7 +1248,7 @@ export class Query {
     }
 
     C[mode === 'captures'
-      ? '_ts_query_captures_compact_wasm'
+      ? '_ts_query_captures_wasm'
       : mode === 'captureRanges'
         ? '_ts_query_capture_ranges_wasm'
         : '_ts_query_matches_wasm'](
@@ -1358,7 +1368,6 @@ export class Query {
         const predicates = this.textPredicates[patternIndex];
         const accepted = evaluateChunkPredicates(
           chunk,
-          patternIndex,
           predicates,
           readText,
           chunkStack,
@@ -1370,7 +1379,7 @@ export class Query {
         result.push({
           patternIndex,
           name: item.name,
-          node: item.node,
+          node: materializeCaptureNode(item),
           setProperties: this.setProperties[patternIndex],
           assertedProperties: this.assertedProperties[patternIndex],
           refutedProperties: this.refutedProperties[patternIndex],

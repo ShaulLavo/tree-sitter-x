@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { readFileSync } from 'fs';
 import path from 'path';
-import { Language, Parser, Query, type QueryCapture, type Tree } from '../src';
+import { Edit, Language, Parser, Query, type QueryCapture, type Tree } from '../src';
 import { C } from '../src/constants';
 import { marshalNode } from '../src/marshal';
 import { TRANSFER_BUFFER } from '../src/parser';
@@ -25,20 +25,6 @@ beforeAll(async () => {
   const jsWasm = readFileSync(path.join(process.cwd(), '../../target/release/tree-sitter-javascript.wasm'));
   UpstreamJavaScript = await upstream.Language.load(jsWasm);
 });
-
-function upstreamCaptures(querySource: string, code: string): string[] {
-  const parser = new upstream.Parser();
-  parser.setLanguage(UpstreamJavaScript);
-  const tree = parser.parse(code)!;
-  const query = new upstream.Query(UpstreamJavaScript, querySource);
-  try {
-    return summarizeCaptures(query.captures(tree.rootNode));
-  } finally {
-    query.delete();
-    tree.delete();
-    parser.delete();
-  }
-}
 
 afterEach(() => {
   for (const release of dispose.splice(0).reverse()) release();
@@ -70,25 +56,77 @@ interface CompactPacketStats {
   readonly emitCount: number;
 }
 
-function inspectCompactPacket(query: Query, tree: Tree, hasPredicatesPatternCount: number): CompactPacketStats {
-  const words = hasPredicatesPatternCount > 0 ? (hasPredicatesPatternCount + 31) >>> 5 : 0;
-  const maskAddress = words > 0 ? (C._malloc(words * 4) >>> 0) : 0;
-  try {
-    if (words > 0) {
-      const heapU32 = C.HEAPU32;
-      const base = maskAddress >>> 2;
-      for (let w = 0; w < words; w++) heapU32[base + w] = 0;
-      for (let p = 0; p < hasPredicatesPatternCount; p++) {
-        heapU32[base + (p >>> 5)] |= 1 << (p & 31);
-      }
+function scanCompactPacket(heapU32: Uint32Array, startAddress: number, totalWords: number): CompactPacketStats {
+  let word = startAddress >>> 2;
+  const endWord = word + totalWords;
+  let singleCount = 0;
+  let chunkCount = 0;
+  let chainedChunkCount = 0;
+  let chunkCaptureCount = 0;
+  let emitCount = 0;
+  const definedChunks = new Set<number>();
+
+  while (word < endWord) {
+    const tag = heapU32[word];
+    if (tag === 0) {
+      singleCount++;
+      word += 8;
+      continue;
     }
+    if (tag === 1) {
+      const chunkId = heapU32[word + 1];
+      const parentId = heapU32[word + 2];
+      const deltaCount = heapU32[word + 3];
+      expect(definedChunks.has(chunkId)).toBe(false);
+      if (parentId !== 0) {
+        // Strict define-before-reference invariant.
+        expect(definedChunks.has(parentId)).toBe(true);
+        chainedChunkCount++;
+      }
+      definedChunks.add(chunkId);
+      chunkCount++;
+      chunkCaptureCount += deltaCount;
+      word += 4 + deltaCount * 6;
+      continue;
+    }
+    if (tag === 2) {
+      const chunkId = heapU32[word + 1];
+      expect(definedChunks.has(chunkId)).toBe(true);
+      emitCount++;
+      word += 4;
+      continue;
+    }
+    throw new Error(`Unexpected tag ${tag}`);
+  }
+  expect(word).toBe(endWord);
+  return { totalWords, singleCount, chunkCount, chainedChunkCount, chunkCaptureCount, emitCount };
+}
+
+function allocatePredicateMask(patternCount: number): [number, number] {
+  if (patternCount <= 0) return [0, 0];
+  const words = (patternCount + 31) >>> 5;
+  const address = C._malloc(words * 4) >>> 0;
+  expect(address).toBeGreaterThan(0);
+  const heapU32 = C.HEAPU32;
+  const base = address >>> 2;
+  for (let w = 0; w < words; w++) heapU32[base + w] = 0;
+  for (let p = 0; p < patternCount; p++) {
+    heapU32[base + (p >>> 5)] |= 1 << (p & 31);
+  }
+  return [address, words];
+}
+
+function inspectCompactPacket(query: Query, tree: Tree, hasPredicatesPatternCount: number): CompactPacketStats {
+  const [maskAddress, words] = allocatePredicateMask(hasPredicatesPatternCount);
+  let startAddress = 0;
+  try {
     marshalNode(tree.rootNode);
     const transferWord = TRANSFER_BUFFER >>> 2;
     C.HEAP32[transferWord + 5] = 0;
     C.HEAPU32[transferWord + 6] = maskAddress;
     C.HEAPU32[transferWord + 7] = words;
 
-    C._ts_query_captures_compact_wasm(
+    C._ts_query_captures_wasm(
       handle(query),
       handle(tree),
       0, 0, 0, 0,
@@ -101,86 +139,25 @@ function inspectCompactPacket(query: Query, tree: Tree, hasPredicatesPatternCoun
 
     const heapU32 = C.HEAPU32;
     const totalWords = heapU32[transferWord];
-    const startAddress = heapU32[transferWord + 1];
-    try {
-      let word = startAddress >>> 2;
-      const endWord = word + totalWords;
-      let singleCount = 0;
-      let chunkCount = 0;
-      let chainedChunkCount = 0;
-      let chunkCaptureCount = 0;
-      let emitCount = 0;
-      const definedChunks = new Set<number>();
-
-      while (word < endWord) {
-        const tag = heapU32[word];
-        if (tag === 0) {
-          singleCount++;
-          word += 8;
-          continue;
-        }
-        if (tag === 1) {
-          const chunkId = heapU32[word + 1];
-          const parentId = heapU32[word + 2];
-          const deltaCount = heapU32[word + 3];
-          expect(definedChunks.has(chunkId)).toBe(false);
-          if (parentId !== 0) {
-            // Strict define-before-reference invariant.
-            expect(definedChunks.has(parentId)).toBe(true);
-            chainedChunkCount++;
-          }
-          definedChunks.add(chunkId);
-          chunkCount++;
-          chunkCaptureCount += deltaCount;
-          word += 4 + deltaCount * 6;
-          continue;
-        }
-        if (tag === 2) {
-          const chunkId = heapU32[word + 1];
-          expect(definedChunks.has(chunkId)).toBe(true);
-          emitCount++;
-          word += 4;
-          continue;
-        }
-        throw new Error(`Unexpected tag ${tag}`);
-      }
-      expect(word).toBe(endWord);
-      return { totalWords, singleCount, chunkCount, chainedChunkCount, chunkCaptureCount, emitCount };
-    } finally {
-      C._free(startAddress);
-    }
+    startAddress = heapU32[transferWord + 1];
+    return scanCompactPacket(heapU32, startAddress, totalWords);
   } finally {
+    if (startAddress !== 0) C._free(startAddress);
     if (maskAddress !== 0) C._free(maskAddress);
   }
 }
 
-function legacyCaptureCountAndWords(query: Query, tree: Tree): { count: number; totalWords: number } {
-  marshalNode(tree.rootNode);
-  const transferWord = TRANSFER_BUFFER >>> 2;
-  C.HEAP32[transferWord + 5] = 0;
-  C._ts_query_captures_wasm(
-    handle(query),
-    handle(tree),
-    0, 0, 0, 0,
-    0, 0,
-    0, 0, 0, 0,
-    0, 0,
-    0xffffffff,
-    0xffffffff,
-  );
-  const heapU32 = C.HEAPU32;
-  const count = heapU32[transferWord];
-  const startAddress = heapU32[transferWord + 1];
+function upstreamCaptures(querySource: string, code: string): string[] {
+  const parser = new upstream.Parser();
+  parser.setLanguage(UpstreamJavaScript);
+  const tree = parser.parse(code)!;
+  const query = new upstream.Query(UpstreamJavaScript, querySource);
   try {
-    let word = startAddress >>> 2;
-    const startWord = word;
-    for (let i = 0; i < count; i++) {
-      const captureCount = heapU32[word + 1];
-      word += 3 + captureCount * 6;
-    }
-    return { count, totalWords: word - startWord };
+    return summarizeCaptures(query.captures(tree.rootNode));
   } finally {
-    C._free(startAddress);
+    query.delete();
+    tree.delete();
+    parser.delete();
   }
 }
 
@@ -205,10 +182,10 @@ describe('compact linear query capture serialization (S15)', () => {
     expect(noPred2000.totalWords).toBe(2000 * 8);
     expect(queryNoPred.captures(tree2000.rootNode)).toHaveLength(2000);
 
-    // Predicate-bearing path: strictly linear words vs quadratic legacy packet
+    // Predicate-bearing path: strictly linear words vs quadratic legacy format (N*(3 + 6*N) words)
     const pred500 = inspectCompactPacket(queryWithPred, tree500, 1);
     const pred2000 = inspectCompactPacket(queryWithPred, tree2000, 1);
-    const legacy500 = legacyCaptureCountAndWords(queryWithPred, tree500);
+    const legacyFinished500Words = 500 * (3 + 6 * 500);
 
     expect(pred500.emitCount).toBe(500);
     expect(pred500.chunkCaptureCount).toBe(500);
@@ -216,8 +193,7 @@ describe('compact linear query capture serialization (S15)', () => {
     expect(pred2000.chunkCaptureCount).toBe(2000);
     // Scaling from 500 -> 2000 (4x) must stay linear (<= 4.5x), not quadratic (~16x)
     expect(pred2000.totalWords / pred500.totalWords).toBeLessThan(4.5);
-    // Legacy packet at N=500 is already O(N^2) (~750k words vs ~5k words compact)
-    expect(legacy500.totalWords).toBeGreaterThan(pred500.totalWords * 100);
+    expect(legacyFinished500Words).toBeGreaterThan(pred500.totalWords * 100);
 
     // Exact parity and single-pass predicate evaluation on finished chunks
     let reads = 0;
@@ -233,15 +209,12 @@ describe('compact linear query capture serialization (S15)', () => {
     reads = 0;
     const caps = queryWithPred.captures(trackedTree.rootNode);
     expect(caps).toHaveLength(500);
-    // Each comment node text is read at most once despite 500 capture emissions
     expect(reads).toBe(500);
     expect(caps[0].node.text).toBe('// c0');
     expect(caps[499].node.text).toBe('// c499');
   });
 
   it('handles unfinished matches emitting while growing through counts 1..N in linear Wasm words', () => {
-    // An anchored quantified pattern with no trailing required sibling becomes definite as soon
-    // as the first item matches and emits captures while still growing through counts 1..N.
     const pattern = '((statement_block . (expression_statement (identifier) @item)+) (#match? @item "^x"))';
     const q = makeQuery(pattern);
     const makeBlock = (n: number) => `{ ${Array.from({ length: n }, (_, i) => `x${i};`).join(' ')} }`;
@@ -260,13 +233,9 @@ describe('compact linear query capture serialization (S15)', () => {
 
     const caps = q.captures(tree400.rootNode);
     expect(summarizeCaptures(caps)).toEqual(upstreamCaptures(pattern, code400));
-    const uniqueNodes = new Set(caps.map((c) => c.node));
-    expect(uniqueNodes.size).toBe(400);
   });
 
-  it('handles forked parents discarded before child emits with strict define-before-reference', () => {
-    // Anchored quantified prefix forks into an alternation where the first branch fails and is
-    // discarded before the second branch emits.
+  it('handles forked parents discarded before child emits and reclaims repeated dead forks', () => {
     const pattern = `
       (
         (statement_block
@@ -292,16 +261,15 @@ describe('compact linear query capture serialization (S15)', () => {
     expect(caps).toHaveLength(201);
     expect(caps[200].name).toBe('str');
 
-    // Dead branch only (neither alternation arm matches): 0 chunk bytes emitted.
-    const deadTree = parseJs(`{ ${Array.from({ length: 200 }, (_, i) => `x${i};`).join(' ')} true; }`);
+    // Repeated dead-branch blocks emit 0 bytes and reclaim fork chunk slots without growing memory.
+    const deadBlock = `{ ${Array.from({ length: 40 }, (_, i) => `x${i};`).join(' ')} true; }`;
+    const deadTree = parseJs(Array.from({ length: 50 }, () => deadBlock).join('\n'));
     const deadStats = inspectCompactPacket(q, deadTree, 1);
     expect(deadStats.totalWords).toBe(0);
     expect(q.captures(deadTree.rootNode)).toEqual([]);
   });
 
-  it('shares prefixes with zero copying across multi-branch forks with distinct suffixes', () => {
-    // A long shared anchored prefix emits while growing, then forks into multiple succeeding
-    // branches (parent without optional tail + two distinct suffix arms) sharing one prefix chunk.
+  it('shares prefixes in Wasm while returning independent mutable Node wrappers across branches', () => {
     const pattern = `
       (
         (statement_block
@@ -319,17 +287,49 @@ describe('compact linear query capture serialization (S15)', () => {
     const tree = parseJs(source);
 
     const stats = inspectCompactPacket(q, tree, 1);
-    // All three succeeding states share the prefix chunk once (3 * (prefixCount + 1) emits,
-    // ~prefixCount + 3 unique captures marshaled).
     expect(stats.emitCount).toBe((prefixCount + 1) * 3);
     expect(stats.chainedChunkCount).toBeGreaterThanOrEqual(2);
     expect(stats.chunkCaptureCount).toBeLessThanOrEqual(prefixCount + 4);
 
     const caps = q.captures(tree.rootNode);
     expect(summarizeCaptures(caps)).toEqual(upstreamCaptures(pattern, source));
-    // Shared prefix Node instances are reused across branches (zero prefix copying in JS!)
-    const uniqueNodes = new Set(caps.map((c) => c.node));
-    expect(uniqueNodes.size).toBeLessThanOrEqual(prefixCount + 4);
+
+    // Mutating one returned Node via Node.edit() must not mutate sibling results from other branches.
+    const firstP0 = caps.find((c) => c.name === 'prefix' && c.node.startIndex === 2)!;
+    const secondP0 = caps.find((c) => c !== firstP0 && c.name === 'prefix' && c.node.startIndex === 2)!;
+    expect(firstP0.node).not.toBe(secondP0.node);
+    const originalStart = secondP0.node.startIndex;
+    firstP0.node.edit(new Edit({
+      startIndex: 0,
+      oldEndIndex: 0,
+      newEndIndex: 5,
+      startPosition: { row: 0, column: 0 },
+      oldEndPosition: { row: 0, column: 0 },
+      newEndPosition: { row: 0, column: 5 },
+    }));
+    expect(firstP0.node.startIndex).toBe(originalStart + 5);
+    expect(secondP0.node.startIndex).toBe(originalStart);
+  });
+
+  it('preserves predicate mask when delete() is rejected during an active query', () => {
+    const q = makeQuery('(((identifier) @id) (#eq? @id "keep"))');
+    const tree = parseJs('drop; keep; drop; keep;');
+    let rejected = false;
+    const first = q.captures(tree.rootNode, {
+      progressCallback: () => {
+        if (!rejected) {
+          rejected = true;
+          expect(() => {
+            q.delete();
+          }).toThrow();
+        }
+        return false;
+      },
+    });
+    expect(summarizeCaptures(first)).toEqual(['0:id@6-10', '0:id@18-22']);
+    // Predicate mask must still be valid and intact on subsequent calls.
+    const second = q.captures(tree.rootNode);
+    expect(summarizeCaptures(second)).toEqual(['0:id@6-10', '0:id@18-22']);
   });
 
   it('preserves capture-to-capture #eq?, #any-of?, #not-eq?, and properties in compact mode', () => {

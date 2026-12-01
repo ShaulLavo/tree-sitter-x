@@ -231,7 +231,7 @@ typedef struct {
   uint32_t parent_id;
   uint32_t base_len;
   uint32_t total_len;
-  uint32_t captures_offset;
+  uint32_t ref_count;
   bool emitted;
 } CaptureChunkNode;
 
@@ -253,10 +253,11 @@ typedef struct {
   // allocate any new ones. We use an invalid value (`UINT32_MAX`) for a capture
   // list's length to indicate that it's not in use.
   Array(uint32_t) free_id_stack;
-  // Optional prefix-chunk DAG used by compact capture serialization.
+  // Optional prefix-chunk DAG metadata used by compact capture serialization.
+  // Empty and untouched unless chunk tracking is explicitly enabled.
   Array(CaptureChunkCursor) chunk_cursors;
   Array(CaptureChunkNode) chunks;
-  Array(TSQueryCapture) chunk_captures;
+  Array(uint32_t) free_chunk_ids;
 } CaptureListPool;
 
 /*
@@ -507,21 +508,25 @@ static CaptureListPool capture_list_pool_new(void) {
     .free_id_stack = array_new(),
     .chunk_cursors = array_new(),
     .chunks = array_new(),
-    .chunk_captures = array_new(),
+    .free_chunk_ids = array_new(),
   };
+}
+
+static void capture_list_pool_delete_chunks(CaptureListPool *self) {
+  array_delete(&self->chunk_cursors);
+  array_delete(&self->chunks);
+  array_delete(&self->free_chunk_ids);
 }
 
 static void capture_list_pool_reset(CaptureListPool *self) {
   array_clear(&self->free_id_stack);
-  array_clear(&self->chunks);
-  array_clear(&self->chunk_captures);
+  if (self->chunk_cursors.size > 0 || self->chunks.size > 0 || self->free_chunk_ids.size > 0) {
+    capture_list_pool_delete_chunks(self);
+  }
   for (uint32_t i = 0; i < self->list.size; i++) {
     // This invalid size means that the list is not in use.
     array_get(&self->list, i)->size = UINT32_MAX;
     array_push(&self->free_id_stack, i);
-  }
-  for (uint32_t i = 0; i < self->chunk_cursors.size; i++) {
-    *array_get(&self->chunk_cursors, i) = (CaptureChunkCursor) {0, 0};
   }
 }
 
@@ -531,9 +536,7 @@ static void capture_list_pool_delete(CaptureListPool *self) {
   }
   array_delete(&self->list);
   array_delete(&self->free_id_stack);
-  array_delete(&self->chunk_cursors);
-  array_delete(&self->chunks);
-  array_delete(&self->chunk_captures);
+  capture_list_pool_delete_chunks(self);
 }
 
 static const CaptureList *capture_list_pool_get(const CaptureListPool *self, uint32_t id) {
@@ -552,12 +555,44 @@ static bool capture_list_pool_is_empty(const CaptureListPool *self) {
   return self->free_id_stack.size == 0 && self->list.size >= self->max_capture_list_count;
 }
 
+static void capture_chunk_release(CaptureListPool *self, uint32_t chunk_id) {
+  uint32_t id = chunk_id;
+  while (id != 0 && id <= self->chunks.size) {
+    CaptureChunkNode *node = array_get(&self->chunks, id - 1);
+    ts_assert(node->ref_count > 0);
+    node->ref_count--;
+    if (node->ref_count > 0 || node->emitted) break;
+    uint32_t parent_id = node->parent_id;
+    node->parent_id = 0;
+    array_push(&self->free_chunk_ids, id);
+    id = parent_id;
+  }
+}
+
+static void capture_list_pool_clear_chunk_cursor(CaptureListPool *self, uint32_t id) {
+  if (id >= self->chunk_cursors.size) return;
+  CaptureChunkCursor *cursor = array_get(&self->chunk_cursors, id);
+  uint32_t chunk_id = cursor->chunk_id;
+  *cursor = (CaptureChunkCursor) {0, 0};
+  if (chunk_id != 0) capture_chunk_release(self, chunk_id);
+}
+
+static CaptureChunkCursor *capture_list_pool_ensure_chunk_cursor(
+  CaptureListPool *self,
+  uint32_t id
+) {
+  while (self->chunk_cursors.size <= id) {
+    array_push(&self->chunk_cursors, ((CaptureChunkCursor) {0, 0}));
+  }
+  return array_get(&self->chunk_cursors, id);
+}
+
 static uint32_t capture_list_pool_acquire(CaptureListPool *self) {
   // First see if any already allocated capture list is currently unused.
   if (self->free_id_stack.size > 0) {
     uint32_t id = array_pop(&self->free_id_stack);
     array_clear(array_get(&self->list, id));
-    *array_get(&self->chunk_cursors, id) = (CaptureChunkCursor) {0, 0};
+    if (self->chunk_cursors.size > 0) capture_list_pool_clear_chunk_cursor(self, id);
     return id;
   }
 
@@ -570,7 +605,6 @@ static uint32_t capture_list_pool_acquire(CaptureListPool *self) {
   CaptureList list;
   array_init(&list);
   array_push(&self->list, list);
-  array_push(&self->chunk_cursors, ((CaptureChunkCursor) {0, 0}));
   return i;
 }
 
@@ -579,36 +613,34 @@ static void capture_list_pool_release(CaptureListPool *self, uint32_t id) {
   CaptureList *list = array_get(&self->list, id);
   if (list->size == UINT32_MAX) return; // Guard against releasing a list twice
   list->size = UINT32_MAX;
-  *array_get(&self->chunk_cursors, id) = (CaptureChunkCursor) {0, 0};
+  if (self->chunk_cursors.size > 0) capture_list_pool_clear_chunk_cursor(self, id);
   array_push(&self->free_id_stack, id);
 }
 
 static uint32_t capture_list_pool_freeze_chunk(CaptureListPool *self, uint32_t list_id) {
   if (list_id >= self->list.size) return 0;
   const CaptureList *list = array_get(&self->list, list_id);
-  CaptureChunkCursor *cursor = array_get(&self->chunk_cursors, list_id);
   if (list->size == UINT32_MAX || list->size == 0) return 0;
+  CaptureChunkCursor *cursor = capture_list_pool_ensure_chunk_cursor(self, list_id);
   if (cursor->chunk_len == list->size && cursor->chunk_id != 0) {
     return cursor->chunk_id;
   }
   ts_assert(list->size > cursor->chunk_len);
-  uint32_t delta_count = list->size - cursor->chunk_len;
-  uint32_t offset = self->chunk_captures.size;
-  array_grow_by(&self->chunk_captures, delta_count);
-  memcpy(
-    self->chunk_captures.contents + offset,
-    list->contents + cursor->chunk_len,
-    delta_count * sizeof(TSQueryCapture)
-  );
   CaptureChunkNode node = {
     .parent_id = cursor->chunk_id,
     .base_len = cursor->chunk_len,
     .total_len = list->size,
-    .captures_offset = offset,
+    .ref_count = 1,
     .emitted = false,
   };
-  array_push(&self->chunks, node);
-  uint32_t chunk_id = self->chunks.size;
+  uint32_t chunk_id;
+  if (self->free_chunk_ids.size > 0) {
+    chunk_id = array_pop(&self->free_chunk_ids);
+    *array_get(&self->chunks, chunk_id - 1) = node;
+  } else {
+    array_push(&self->chunks, node);
+    chunk_id = self->chunks.size;
+  }
   cursor->chunk_id = chunk_id;
   cursor->chunk_len = list->size;
   return chunk_id;
@@ -4096,6 +4128,13 @@ void ts_query_cursor_enable_capture_chunks(
   self->track_capture_chunks = predicate_mask != NULL && predicate_mask_words > 0;
 }
 
+void ts_query_cursor_disable_capture_chunks(TSQueryCursor *self) {
+  self->chunk_predicate_mask = NULL;
+  self->chunk_predicate_mask_words = 0;
+  self->track_capture_chunks = false;
+  capture_list_pool_delete_chunks(&self->capture_list_pool);
+}
+
 void ts_query_cursor_exec_with_options(
   TSQueryCursor *self,
   const TSQuery *query,
@@ -4457,8 +4496,9 @@ static CaptureList *ts_query_cursor__prepare_to_capture(
           state->capture_list_id
         );
         array_clear(list);
-        *array_get(&self->capture_list_pool.chunk_cursors, state->capture_list_id) =
-          (CaptureChunkCursor) {0, 0};
+        if (self->capture_list_pool.chunk_cursors.size > 0) {
+          capture_list_pool_clear_chunk_cursor(&self->capture_list_pool, state->capture_list_id);
+        }
         return list;
       } else {
         LOG("  ran out of capture lists");
@@ -4525,11 +4565,17 @@ static QueryState *ts_query_cursor__copy_state(
         &self->capture_list_pool,
         state->capture_list_id
       );
-      *array_get(&self->capture_list_pool.chunk_cursors, copy.capture_list_id) =
-        (CaptureChunkCursor) {
-          .chunk_id = shared_chunk_id,
-          .chunk_len = old_captures->size,
-        };
+      CaptureChunkCursor *copy_cursor = capture_list_pool_ensure_chunk_cursor(
+        &self->capture_list_pool,
+        copy.capture_list_id
+      );
+      if (shared_chunk_id != 0) {
+        array_get(&self->capture_list_pool.chunks, shared_chunk_id - 1)->ref_count++;
+      }
+      *copy_cursor = (CaptureChunkCursor) {
+        .chunk_id = shared_chunk_id,
+        .chunk_len = old_captures->size,
+      };
     }
   }
 
@@ -5639,8 +5685,6 @@ bool ts_query_cursor_get_capture_chunk(
   out->parent_id = node->parent_id;
   out->base_len = node->base_len;
   out->total_len = node->total_len;
-  out->delta_count = node->total_len - node->base_len;
-  out->captures = self->capture_list_pool.chunk_captures.contents + node->captures_offset;
   return true;
 }
 

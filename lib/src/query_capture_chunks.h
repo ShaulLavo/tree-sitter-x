@@ -9,8 +9,6 @@ typedef struct {
   uint32_t parent_id;
   uint32_t base_len;
   uint32_t total_len;
-  const TSQueryCapture *captures;
-  uint32_t delta_count;
 } TSQueryCaptureChunk;
 
 void ts_query_cursor_enable_capture_chunks(
@@ -18,6 +16,8 @@ void ts_query_cursor_enable_capture_chunks(
   const uint32_t *predicate_mask,
   uint32_t predicate_mask_words
 );
+
+void ts_query_cursor_disable_capture_chunks(TSQueryCursor *self);
 
 bool ts_query_cursor_next_capture_chunked(
   TSQueryCursor *self,
