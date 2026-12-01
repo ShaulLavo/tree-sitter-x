@@ -1,6 +1,6 @@
 import { INTERNAL, Point, ZERO_POINT, SIZE_OF_INT, C } from './constants';
 import { Node } from './node';
-import { getText } from './tree';
+import { getText, Tree } from './tree';
 import { marshalNode } from './marshal';
 import { TRANSFER_BUFFER } from './parser';
 import { Language } from './language';
@@ -198,6 +198,13 @@ const isCaptureStep = (step: PredicateStep): step is Extract<PredicateStep, { ty
 const isStringStep = (step: PredicateStep): step is Extract<PredicateStep, { type: 'string' }> =>
   step.type === 'string';
 
+interface CaptureItem {
+  readonly name: string;
+  readonly node: Node;
+}
+
+type CaptureSegments = readonly (readonly CaptureItem[])[];
+
 /**
  * @internal
  *
@@ -205,7 +212,112 @@ const isStringStep = (step: PredicateStep): step is Extract<PredicateStep, { typ
  * condition. This is used in the built-in `eq?`, `match?`, and `any-of?`
  * predicates.
  */
-export type TextPredicate = (captures: QueryCapture[], readText: (node: Node) => string) => boolean;
+export type TextPredicate = (segments: CaptureSegments, readText: (node: Node) => string) => boolean;
+
+const CAPTURE_PACKET_TAG_SINGLE = 0;
+const CAPTURE_PACKET_TAG_CHUNK = 1;
+const CAPTURE_PACKET_TAG_EMIT = 2;
+
+interface CaptureChunk {
+  readonly parent: CaptureChunk | null;
+  readonly jump: CaptureChunk | null;
+  readonly depth: number;
+  readonly baseLen: number;
+  readonly totalLen: number;
+  readonly items: readonly CaptureItem[];
+  evalPattern: number;
+  evalResult: boolean;
+  evalCache: Map<number, boolean> | null;
+}
+
+function createCaptureChunk(parent: CaptureChunk | null, items: readonly CaptureItem[]): CaptureChunk {
+  const depth = parent === null ? 1 : parent.depth + 1;
+  const baseLen = parent === null ? 0 : parent.totalLen;
+  let jump: CaptureChunk | null = parent;
+  if (parent !== null) {
+    const p1 = parent.jump;
+    const p2 = p1?.jump ?? null;
+    if (p1 !== null && p2 !== null && parent.depth - p1.depth === p1.depth - p2.depth) {
+      jump = p2;
+    }
+  }
+  return {
+    parent,
+    jump,
+    depth,
+    baseLen,
+    totalLen: baseLen + items.length,
+    items,
+    evalPattern: -1,
+    evalResult: false,
+    evalCache: null,
+  };
+}
+
+function getCaptureAt(chunk: CaptureChunk, index: number): CaptureItem {
+  let cur = chunk;
+  while (index < cur.baseLen) {
+    const jump = cur.jump;
+    cur = jump !== null && index < jump.totalLen ? jump : cur.parent!;
+  }
+  return cur.items[index - cur.baseLen];
+}
+
+function collectChunkSegments(
+  chunk: CaptureChunk,
+  chunkStack: CaptureChunk[],
+  segments: (readonly CaptureItem[])[],
+): void {
+  chunkStack.length = 0;
+  for (let cur: CaptureChunk | null = chunk; cur !== null; cur = cur.parent) {
+    chunkStack.push(cur);
+  }
+  const len = chunkStack.length;
+  segments.length = len;
+  for (let i = 0; i < len; i++) {
+    segments[i] = chunkStack[len - 1 - i].items;
+  }
+}
+
+function evaluateChunkPredicates(
+  chunk: CaptureChunk,
+  patternIndex: number,
+  predicates: readonly TextPredicate[],
+  readText: (node: Node) => string,
+  chunkStack: CaptureChunk[],
+  segments: (readonly CaptureItem[])[],
+): boolean {
+  if (chunk.evalPattern === patternIndex) return chunk.evalResult;
+  const cached = chunk.evalCache?.get(patternIndex);
+  if (cached !== undefined) return cached;
+
+  collectChunkSegments(chunk, chunkStack, segments);
+  let accepted = true;
+  for (const predicate of predicates) {
+    if (!predicate(segments, readText)) {
+      accepted = false;
+      break;
+    }
+  }
+  if (chunk.evalPattern === -1) {
+    chunk.evalPattern = patternIndex;
+    chunk.evalResult = accepted;
+  } else {
+    chunk.evalCache ??= new Map();
+    chunk.evalCache.set(patternIndex, accepted);
+  }
+  return accepted;
+}
+
+function readNodeFromHeap(heap32: Int32Array, word: number, tree: Tree): Node {
+  return new Node(INTERNAL, {
+    id: heap32[word],
+    tree,
+    startIndex: heap32[word + 1],
+    startPosition: { row: heap32[word + 2], column: heap32[word + 3] },
+    other: heap32[word + 4],
+  });
+}
 
 interface RangeNode {
   id: number;
@@ -257,8 +369,9 @@ function acceptsRangeMatch(
     scratch[j] = capture;
     pWord += 6;
   }
+  const segments: CaptureSegments = [scratch];
   for (const predicate of predicates) {
-    if (!predicate(scratch, readRangeText)) return false;
+    if (!predicate(segments, readRangeText)) return false;
   }
   return true;
 }
@@ -336,8 +449,23 @@ function matchesCapturePair(
   return false;
 }
 
+function collectCapturePairNodes(
+  segments: CaptureSegments,
+  captureName1: string,
+  captureName2: string,
+  nodes1: Node[],
+  nodes2: Node[],
+): void {
+  for (const segment of segments) {
+    for (const c of segment) {
+      if (c.name === captureName1) nodes1.push(c.node);
+      if (c.name === captureName2) nodes2.push(c.node);
+    }
+  }
+}
+
 function evalCaptureEquality(
-  captures: QueryCapture[],
+  segments: CaptureSegments,
   captureName1: string,
   captureName2: string,
   isPositive: boolean,
@@ -346,10 +474,7 @@ function evalCaptureEquality(
 ): boolean {
   const nodes1: Node[] = [];
   const nodes2: Node[] = [];
-  for (const c of captures) {
-    if (c.name === captureName1) nodes1.push(c.node);
-    if (c.name === captureName2) nodes2.push(c.node);
-  }
+  collectCapturePairNodes(segments, captureName1, captureName2, nodes1, nodes2);
   if (!nodes2.length) return matchAll && nodes1.length === 0;
   for (const n1 of nodes1) {
     const matched = matchesCapturePair(readText(n1), nodes2, isPositive, readText);
@@ -360,24 +485,26 @@ function evalCaptureEquality(
 }
 
 function evalLiteralEquality(
-  captures: QueryCapture[],
+  segments: CaptureSegments,
   captureName: string,
   stringValue: string,
   isPositive: boolean,
   matchAll: boolean,
   readText: (node: Node) => string,
 ): boolean {
-  for (const c of captures) {
-    if (c.name !== captureName) continue;
-    const matched = (readText(c.node) === stringValue) === isPositive;
-    if (matchAll && !matched) return false;
-    if (!matchAll && matched) return true;
+  for (const segment of segments) {
+    for (const c of segment) {
+      if (c.name !== captureName) continue;
+      const matched = (readText(c.node) === stringValue) === isPositive;
+      if (matchAll && !matched) return false;
+      if (!matchAll && matched) return true;
+    }
   }
   return matchAll;
 }
 
 function evalRegexPredicate(
-  captures: QueryCapture[],
+  segments: CaptureSegments,
   captureName: string,
   regex: RegExp,
   isPositive: boolean,
@@ -385,28 +512,32 @@ function evalRegexPredicate(
   readText: (node: Node) => string,
 ): boolean {
   let sawCapture = false;
-  for (const c of captures) {
-    if (c.name !== captureName) continue;
-    sawCapture = true;
-    const matched = regex.test(readText(c.node)) === isPositive;
-    if (matchAll && !matched) return false;
-    if (!matchAll && matched) return true;
+  for (const segment of segments) {
+    for (const c of segment) {
+      if (c.name !== captureName) continue;
+      sawCapture = true;
+      const matched = regex.test(readText(c.node)) === isPositive;
+      if (matchAll && !matched) return false;
+      if (!matchAll && matched) return true;
+    }
   }
   return sawCapture ? matchAll : !isPositive;
 }
 
 function evalAnyOfPredicate(
-  captures: QueryCapture[],
+  segments: CaptureSegments,
   captureName: string,
   values: Set<string>,
   isPositive: boolean,
   readText: (node: Node) => string,
 ): boolean {
   let sawCapture = false;
-  for (const c of captures) {
-    if (c.name !== captureName) continue;
-    sawCapture = true;
-    if (values.has(readText(c.node)) !== isPositive) return false;
+  for (const segment of segments) {
+    for (const c of segment) {
+      if (c.name !== captureName) continue;
+      sawCapture = true;
+      if (values.has(readText(c.node)) !== isPositive) return false;
+    }
   }
   return sawCapture || !isPositive;
 }
@@ -644,8 +775,14 @@ function indexForByteOffset(source: string, byteOffset: number): number {
   return new TextEncoder().encodeInto(source, new Uint8Array(byteOffset)).read;
 }
 
-const finalizer = newFinalizer((address: number) => {
-  C._ts_query_delete(address);
+interface QueryFinalizerToken {
+  readonly address: number;
+  maskAddress: number;
+}
+
+const finalizer = newFinalizer((token: QueryFinalizerToken) => {
+  if (token.maskAddress) C._free(token.maskAddress);
+  C._ts_query_delete(token.address);
 });
 
 function throwQueryError(source: string, sourceAddress: number): never {
@@ -787,6 +924,15 @@ export class Query {
   private textPredicates: TextPredicate[][];
 
   /** @internal */
+  private readonly finalizerToken: QueryFinalizerToken;
+
+  /** @internal */
+  private predicateMaskWords = 0;
+
+  /** @internal */
+  private readonly hasTextPredicates: boolean;
+
+  /** @internal */
   private readonly source: string;
 
   /** The names of the captures used in the query. */
@@ -841,11 +987,40 @@ export class Query {
     this.refutedProperties = data.refutedProperties;
     this.source = source;
     this.exceededMatchLimit = false;
-    finalizer?.register(this, data.address, this);
+    this.hasTextPredicates = data.textPredicates.some((p) => p.length > 0);
+    this.finalizerToken = { address: data.address, maskAddress: 0 };
+    finalizer?.register(this, this.finalizerToken, this);
+  }
+
+  /** @internal */
+  private ensurePredicateMask(): [number, number] {
+    if (!this.hasTextPredicates) return [0, 0];
+    if (this.finalizerToken.maskAddress !== 0) {
+      return [this.finalizerToken.maskAddress, this.predicateMaskWords];
+    }
+    const patternCount = this.textPredicates.length;
+    const words = (patternCount + 31) >>> 5;
+    const address = C._malloc(words * 4) >>> 0;
+    const heapU32 = C.HEAPU32;
+    const baseWord = address >>> 2;
+    for (let w = 0; w < words; w++) heapU32[baseWord + w] = 0;
+    for (let p = 0; p < patternCount; p++) {
+      if (this.textPredicates[p].length > 0) {
+        heapU32[baseWord + (p >>> 5)] |= 1 << (p & 31);
+      }
+    }
+    this.finalizerToken.maskAddress = address;
+    this.predicateMaskWords = words;
+    return [address, words];
   }
 
   /** Delete the query, freeing its resources. */
   delete(): void {
+    if (this.finalizerToken.maskAddress !== 0) {
+      C._free(this.finalizerToken.maskAddress);
+      this.finalizerToken.maskAddress = 0;
+      this.predicateMaskWords = 0;
+    }
     C._ts_query_delete(this[0]);
     finalizer?.unregister(this);
     this[0] = 0;
@@ -908,7 +1083,8 @@ export class Query {
       }
 
       const predicates = this.textPredicates[patternIndex];
-      if (predicates.length === 0 || predicates.every((p) => p(captures, readText))) {
+      const segments: CaptureSegments = [captures];
+      if (predicates.length === 0 || predicates.every((p) => p(segments, readText))) {
         if (predicates.length > 0) heap32 = C.HEAP32;
         result[filteredCount++] = {
           patternIndex,
@@ -1052,11 +1228,17 @@ export class Query {
       throw new Error('`startContainingPosition` cannot be greater than `endContainingPosition`');
     }
 
+    const mask = mode === 'captures' ? this.ensurePredicateMask() : null;
     marshalNode(node);
-    C.HEAP32[(TRANSFER_BUFFER >>> 2) + 5] = C.currentQueryProgressCallback ? 1 : 0;
+    const transferWord = TRANSFER_BUFFER >>> 2;
+    C.HEAP32[transferWord + 5] = C.currentQueryProgressCallback ? 1 : 0;
+    if (mask !== null) {
+      C.HEAPU32[transferWord + 6] = mask[0];
+      C.HEAPU32[transferWord + 7] = mask[1];
+    }
 
     C[mode === 'captures'
-      ? '_ts_query_captures_wasm'
+      ? '_ts_query_captures_compact_wasm'
       : mode === 'captureRanges'
         ? '_ts_query_capture_ranges_wasm'
         : '_ts_query_matches_wasm'](
@@ -1078,7 +1260,6 @@ export class Query {
       maxStartDepth,
     );
     const heapU32 = C.HEAPU32;
-    const transferWord = TRANSFER_BUFFER >>> 2;
     const rawCount = heapU32[transferWord];
     const startAddress = heapU32[transferWord + 1];
     const didExceedMatchLimit = heapU32[transferWord + 2];
@@ -1113,43 +1294,36 @@ export class Query {
   }
 
   private capturesWithCursor(node: Node, options: QueryOptions): QueryCapture[] {
-    const [count, startAddress] = this.execute(node, options, 'captures');
+    const [wordCount, startAddress] = this.execute(node, options, 'captures');
     try {
-      return this.readCaptures(node, count, startAddress);
+      return this.readCaptures(node, wordCount, startAddress);
     } finally {
       C._free(startAddress);
     }
   }
 
-  private readCaptures(node: Node, count: number, address: number): QueryCapture[] {
+  private readCaptures(node: Node, wordCount: number, address: number): QueryCapture[] {
     const result = new Array<QueryCapture>();
     const readText = createQueryTextReader();
-    const captures = new Array<QueryCapture>();
     const captureNames = this.captureNames;
     const tree = node.tree;
+    const chunks: (CaptureChunk | undefined)[] = [];
+    const chunkStack: CaptureChunk[] = [];
+    const segments: (readonly CaptureItem[])[] = [];
     let heap32 = C.HEAP32;
     let word = address >>> 2;
-    for (let i = 0; i < count; i++) {
-      const patternIndex = heap32[word];
-      const captureCount = heap32[word + 1];
-      const captureIndex = heap32[word + 2];
-      word += 3;
-      const capturesWord = word;
-      word += captureCount * 6;
+    const endWord = word + wordCount;
 
-      const predicates = this.textPredicates[patternIndex];
-      if (predicates.length === 0) {
-        const cWord = capturesWord + captureIndex * 6;
-        const capturedNode = new Node(INTERNAL, {
-          id: heap32[cWord + 1],
-          tree,
-          startIndex: heap32[cWord + 2],
-          startPosition: { row: heap32[cWord + 3], column: heap32[cWord + 4] },
-          other: heap32[cWord + 5],
-        });
+    while (word < endWord) {
+      const tag = heap32[word];
+      if (tag === CAPTURE_PACKET_TAG_SINGLE) {
+        const patternIndex = heap32[word + 1];
+        const captureNameId = heap32[word + 2];
+        const capturedNode = readNodeFromHeap(heap32, word + 3, tree);
+        word += 8;
         result.push({
           patternIndex,
-          name: captureNames[heap32[cWord]],
+          name: captureNames[captureNameId],
           node: capturedNode,
           setProperties: this.setProperties[patternIndex],
           assertedProperties: this.assertedProperties[patternIndex],
@@ -1158,28 +1332,53 @@ export class Query {
         continue;
       }
 
-      captures.length = captureCount;
-      let cWord = capturesWord;
-      for (let j = 0; j < captureCount; j++) {
-        const capturedNode = new Node(INTERNAL, {
-          id: heap32[cWord + 1],
-          tree,
-          startIndex: heap32[cWord + 2],
-          startPosition: { row: heap32[cWord + 3], column: heap32[cWord + 4] },
-          other: heap32[cWord + 5],
-        });
-        captures[j] = { patternIndex, name: captureNames[heap32[cWord]], node: capturedNode };
-        cWord += 6;
+      if (tag === CAPTURE_PACKET_TAG_CHUNK) {
+        const chunkId = heap32[word + 1];
+        const parentId = heap32[word + 2];
+        const deltaCount = heap32[word + 3];
+        word += 4;
+        const items = new Array<CaptureItem>(deltaCount);
+        for (let j = 0; j < deltaCount; j++) {
+          const captureNameId = heap32[word];
+          const capturedNode = readNodeFromHeap(heap32, word + 1, tree);
+          items[j] = { name: captureNames[captureNameId], node: capturedNode };
+          word += 6;
+        }
+        const parent = parentId === 0 ? null : chunks[parentId]!;
+        chunks[chunkId] = createCaptureChunk(parent, items);
+        continue;
       }
 
-      if (predicates.every(p => p(captures, readText))) {
-        const capture = captures[captureIndex];
-        capture.setProperties = this.setProperties[patternIndex];
-        capture.assertedProperties = this.assertedProperties[patternIndex];
-        capture.refutedProperties = this.refutedProperties[patternIndex];
-        result.push(capture);
+      if (tag === CAPTURE_PACKET_TAG_EMIT) {
+        const chunkId = heap32[word + 1];
+        const patternIndex = heap32[word + 2];
+        const captureIndex = heap32[word + 3];
+        word += 4;
+        const chunk = chunks[chunkId]!;
+        const predicates = this.textPredicates[patternIndex];
+        const accepted = evaluateChunkPredicates(
+          chunk,
+          patternIndex,
+          predicates,
+          readText,
+          chunkStack,
+          segments,
+        );
+        heap32 = C.HEAP32;
+        if (!accepted) continue;
+        const item = getCaptureAt(chunk, captureIndex);
+        result.push({
+          patternIndex,
+          name: item.name,
+          node: item.node,
+          setProperties: this.setProperties[patternIndex],
+          assertedProperties: this.assertedProperties[patternIndex],
+          refutedProperties: this.refutedProperties[patternIndex],
+        });
+        continue;
       }
-      heap32 = C.HEAP32;
+
+      throw new Error(`Unknown compact capture packet tag: ${tag}`);
     }
 
     return result;

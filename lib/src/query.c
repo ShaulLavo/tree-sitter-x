@@ -12,6 +12,7 @@
 #include "./array.h"
 #include "./language.h"
 #include "./point.h"
+#include "./query_capture_chunks.h"
 #include "./tree_cursor.h"
 #include "./unicode.h"
 #include <wctype.h>
@@ -221,6 +222,19 @@ typedef struct {
 typedef Array(QueryState) QueryStateList;
 typedef Array(TSQueryCapture) CaptureList;
 
+typedef struct {
+  uint32_t chunk_id;
+  uint32_t chunk_len;
+} CaptureChunkCursor;
+
+typedef struct {
+  uint32_t parent_id;
+  uint32_t base_len;
+  uint32_t total_len;
+  uint32_t captures_offset;
+  bool emitted;
+} CaptureChunkNode;
+
 /*
  * CaptureListPool - A collection of *lists* of captures. Each query state needs
  * to maintain its own list of captures. To avoid repeated allocations, this struct
@@ -239,6 +253,10 @@ typedef struct {
   // allocate any new ones. We use an invalid value (`UINT32_MAX`) for a capture
   // list's length to indicate that it's not in use.
   Array(uint32_t) free_id_stack;
+  // Optional prefix-chunk DAG used by compact capture serialization.
+  Array(CaptureChunkCursor) chunk_cursors;
+  Array(CaptureChunkNode) chunks;
+  Array(TSQueryCapture) chunk_captures;
 } CaptureListPool;
 
 /*
@@ -376,6 +394,9 @@ struct TSQueryCursor {
   TSQueryCursorState query_state;
   uint64_t visible_intersects_mask;
   uint32_t work_count;
+  const uint32_t *chunk_predicate_mask;
+  uint32_t chunk_predicate_mask_words;
+  bool track_capture_chunks;
   bool has_included_range;
   bool has_containing_range;
   bool visible_intersects_valid;
@@ -484,15 +505,23 @@ static CaptureListPool capture_list_pool_new(void) {
     .empty_list = array_new(),
     .max_capture_list_count = UINT32_MAX,
     .free_id_stack = array_new(),
+    .chunk_cursors = array_new(),
+    .chunks = array_new(),
+    .chunk_captures = array_new(),
   };
 }
 
 static void capture_list_pool_reset(CaptureListPool *self) {
   array_clear(&self->free_id_stack);
+  array_clear(&self->chunks);
+  array_clear(&self->chunk_captures);
   for (uint32_t i = 0; i < self->list.size; i++) {
     // This invalid size means that the list is not in use.
     array_get(&self->list, i)->size = UINT32_MAX;
     array_push(&self->free_id_stack, i);
+  }
+  for (uint32_t i = 0; i < self->chunk_cursors.size; i++) {
+    *array_get(&self->chunk_cursors, i) = (CaptureChunkCursor) {0, 0};
   }
 }
 
@@ -502,6 +531,9 @@ static void capture_list_pool_delete(CaptureListPool *self) {
   }
   array_delete(&self->list);
   array_delete(&self->free_id_stack);
+  array_delete(&self->chunk_cursors);
+  array_delete(&self->chunks);
+  array_delete(&self->chunk_captures);
 }
 
 static const CaptureList *capture_list_pool_get(const CaptureListPool *self, uint32_t id) {
@@ -525,6 +557,7 @@ static uint32_t capture_list_pool_acquire(CaptureListPool *self) {
   if (self->free_id_stack.size > 0) {
     uint32_t id = array_pop(&self->free_id_stack);
     array_clear(array_get(&self->list, id));
+    *array_get(&self->chunk_cursors, id) = (CaptureChunkCursor) {0, 0};
     return id;
   }
 
@@ -537,6 +570,7 @@ static uint32_t capture_list_pool_acquire(CaptureListPool *self) {
   CaptureList list;
   array_init(&list);
   array_push(&self->list, list);
+  array_push(&self->chunk_cursors, ((CaptureChunkCursor) {0, 0}));
   return i;
 }
 
@@ -545,7 +579,39 @@ static void capture_list_pool_release(CaptureListPool *self, uint32_t id) {
   CaptureList *list = array_get(&self->list, id);
   if (list->size == UINT32_MAX) return; // Guard against releasing a list twice
   list->size = UINT32_MAX;
+  *array_get(&self->chunk_cursors, id) = (CaptureChunkCursor) {0, 0};
   array_push(&self->free_id_stack, id);
+}
+
+static uint32_t capture_list_pool_freeze_chunk(CaptureListPool *self, uint32_t list_id) {
+  if (list_id >= self->list.size) return 0;
+  const CaptureList *list = array_get(&self->list, list_id);
+  CaptureChunkCursor *cursor = array_get(&self->chunk_cursors, list_id);
+  if (list->size == UINT32_MAX || list->size == 0) return 0;
+  if (cursor->chunk_len == list->size && cursor->chunk_id != 0) {
+    return cursor->chunk_id;
+  }
+  ts_assert(list->size > cursor->chunk_len);
+  uint32_t delta_count = list->size - cursor->chunk_len;
+  uint32_t offset = self->chunk_captures.size;
+  array_grow_by(&self->chunk_captures, delta_count);
+  memcpy(
+    self->chunk_captures.contents + offset,
+    list->contents + cursor->chunk_len,
+    delta_count * sizeof(TSQueryCapture)
+  );
+  CaptureChunkNode node = {
+    .parent_id = cursor->chunk_id,
+    .base_len = cursor->chunk_len,
+    .total_len = list->size,
+    .captures_offset = offset,
+    .emitted = false,
+  };
+  array_push(&self->chunks, node);
+  uint32_t chunk_id = self->chunks.size;
+  cursor->chunk_id = chunk_id;
+  cursor->chunk_len = list->size;
+  return chunk_id;
 }
 
 /********************
@@ -4005,6 +4071,29 @@ void ts_query_cursor_exec(
   self->work_count = 0;
   self->query_options = NULL;
   self->query_state = (TSQueryCursorState) {0};
+  self->chunk_predicate_mask = NULL;
+  self->chunk_predicate_mask_words = 0;
+  self->track_capture_chunks = false;
+}
+
+static inline bool ts_query_cursor__pattern_has_predicates(
+  const TSQueryCursor *self,
+  uint32_t pattern_index
+) {
+  if (!self->chunk_predicate_mask) return false;
+  uint32_t word_index = pattern_index >> 5;
+  if (word_index >= self->chunk_predicate_mask_words) return false;
+  return (self->chunk_predicate_mask[word_index] & (1u << (pattern_index & 31))) != 0;
+}
+
+void ts_query_cursor_enable_capture_chunks(
+  TSQueryCursor *self,
+  const uint32_t *predicate_mask,
+  uint32_t predicate_mask_words
+) {
+  self->chunk_predicate_mask = predicate_mask;
+  self->chunk_predicate_mask_words = predicate_mask_words;
+  self->track_capture_chunks = predicate_mask != NULL && predicate_mask_words > 0;
 }
 
 void ts_query_cursor_exec_with_options(
@@ -4368,6 +4457,8 @@ static CaptureList *ts_query_cursor__prepare_to_capture(
           state->capture_list_id
         );
         array_clear(list);
+        *array_get(&self->capture_list_pool.chunk_cursors, state->capture_list_id) =
+          (CaptureChunkCursor) {0, 0};
         return list;
       } else {
         LOG("  ran out of capture lists");
@@ -4426,6 +4517,20 @@ static QueryState *ts_query_cursor__copy_state(
       state->capture_list_id
     );
     array_push_all(new_captures, old_captures);
+    if (
+      self->track_capture_chunks &&
+      ts_query_cursor__pattern_has_predicates(self, state->pattern_index)
+    ) {
+      uint32_t shared_chunk_id = capture_list_pool_freeze_chunk(
+        &self->capture_list_pool,
+        state->capture_list_id
+      );
+      *array_get(&self->capture_list_pool.chunk_cursors, copy.capture_list_id) =
+        (CaptureChunkCursor) {
+          .chunk_id = shared_chunk_id,
+          .chunk_len = old_captures->size,
+        };
+    }
   }
 
   array_insert(&self->states, state_index + 1, copy);
@@ -5355,10 +5460,11 @@ void ts_query_cursor_remove_match(
   }
 }
 
-bool ts_query_cursor_next_capture(
+static bool ts_query_cursor__next_capture(
   TSQueryCursor *self,
   TSQueryMatch *match,
-  uint32_t *capture_index
+  uint32_t *capture_index,
+  uint32_t *capture_list_id_out
 ) {
   // The goal here is to return captures in order, even though they may not
   // be discovered in order, because patterns can overlap. Search for matches
@@ -5461,6 +5567,7 @@ bool ts_query_cursor_next_capture(
       match->captures = captures->contents;
       match->capture_count = captures->size;
       *capture_index = state->consumed_capture_count;
+      if (capture_list_id_out) *capture_list_id_out = state->capture_list_id;
       state->consumed_capture_count++;
       // If this state is in the finished_states heap, its sort key has changed
       // (next capture is now later in the document). Restore heap order.
@@ -5491,6 +5598,66 @@ bool ts_query_cursor_next_capture(
       self->finished_states.size == 0
     ) return false;
   }
+}
+
+bool ts_query_cursor_next_capture(
+  TSQueryCursor *self,
+  TSQueryMatch *match,
+  uint32_t *capture_index
+) {
+  return ts_query_cursor__next_capture(self, match, capture_index, NULL);
+}
+
+bool ts_query_cursor_next_capture_chunked(
+  TSQueryCursor *self,
+  TSQueryMatch *match,
+  uint32_t *capture_index,
+  uint32_t *chunk_id,
+  bool *has_predicates
+) {
+  uint32_t capture_list_id = CAPTURE_LIST_NONE;
+  if (!ts_query_cursor__next_capture(self, match, capture_index, &capture_list_id)) {
+    return false;
+  }
+  bool predicates =
+    self->track_capture_chunks &&
+    ts_query_cursor__pattern_has_predicates(self, match->pattern_index);
+  *has_predicates = predicates;
+  *chunk_id = predicates
+    ? capture_list_pool_freeze_chunk(&self->capture_list_pool, capture_list_id)
+    : 0;
+  return true;
+}
+
+bool ts_query_cursor_get_capture_chunk(
+  const TSQueryCursor *self,
+  uint32_t chunk_id,
+  TSQueryCaptureChunk *out
+) {
+  if (chunk_id == 0 || chunk_id > self->capture_list_pool.chunks.size) return false;
+  const CaptureChunkNode *node = array_get(&self->capture_list_pool.chunks, chunk_id - 1);
+  out->parent_id = node->parent_id;
+  out->base_len = node->base_len;
+  out->total_len = node->total_len;
+  out->delta_count = node->total_len - node->base_len;
+  out->captures = self->capture_list_pool.chunk_captures.contents + node->captures_offset;
+  return true;
+}
+
+bool ts_query_cursor_capture_chunk_is_emitted(
+  const TSQueryCursor *self,
+  uint32_t chunk_id
+) {
+  if (chunk_id == 0 || chunk_id > self->capture_list_pool.chunks.size) return true;
+  return array_get(&self->capture_list_pool.chunks, chunk_id - 1)->emitted;
+}
+
+void ts_query_cursor_mark_capture_chunk_emitted(
+  TSQueryCursor *self,
+  uint32_t chunk_id
+) {
+  if (chunk_id == 0 || chunk_id > self->capture_list_pool.chunks.size) return;
+  array_get(&self->capture_list_pool.chunks, chunk_id - 1)->emitted = true;
 }
 
 void ts_query_cursor_set_max_start_depth(
