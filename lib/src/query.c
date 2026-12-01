@@ -4481,47 +4481,46 @@ static CaptureList *ts_query_cursor__prepare_to_capture(
   QueryState *state,
   uint32_t state_index_to_preserve
 ) {
-  if (state->capture_list_id == CAPTURE_LIST_NONE) {
-    state->capture_list_id = capture_list_pool_acquire(&self->capture_list_pool);
-
-    // If there are no capture lists left in the pool, then terminate whichever
-    // state has captured the earliest node in the document, and steal its
-    // capture list.
-    if (state->capture_list_id == CAPTURE_LIST_NONE) {
-      self->did_exceed_match_limit = true;
-      uint32_t state_index, byte_offset, pattern_index;
-      if (
-        ts_query_cursor__first_in_progress_capture(
-          self,
-          &state_index,
-          &byte_offset,
-          &pattern_index,
-          NULL
-        ) &&
-        state_index != state_index_to_preserve
-      ) {
-        LOG(
-          "  abandon state. index:%u, pattern:%u, offset:%u.\n",
-          state_index, pattern_index, byte_offset
-        );
-        QueryState *other_state = array_get(&self->states, state_index);
-        state->capture_list_id = other_state->capture_list_id;
-        other_state->capture_list_id = CAPTURE_LIST_NONE;
-        other_state->dead = true;
-        CaptureList *list = capture_list_pool_get_mut(
-          &self->capture_list_pool,
-          state->capture_list_id
-        );
-        array_clear(list);
-        capture_list_pool_clear_chunk_cursor(&self->capture_list_pool, state->capture_list_id);
-        return list;
-      } else {
-        LOG("  ran out of capture lists");
-        return NULL;
-      }
-    }
+  if (state->capture_list_id != CAPTURE_LIST_NONE) {
+    return capture_list_pool_get_mut(&self->capture_list_pool, state->capture_list_id);
   }
-  return capture_list_pool_get_mut(&self->capture_list_pool, state->capture_list_id);
+  state->capture_list_id = capture_list_pool_acquire(&self->capture_list_pool);
+  if (state->capture_list_id != CAPTURE_LIST_NONE) {
+    return capture_list_pool_get_mut(&self->capture_list_pool, state->capture_list_id);
+  }
+
+  // If there are no capture lists left in the pool, then terminate whichever
+  // state has captured the earliest node in the document, and steal its
+  // capture list.
+  self->did_exceed_match_limit = true;
+  uint32_t state_index, byte_offset, pattern_index;
+  bool found = ts_query_cursor__first_in_progress_capture(
+    self,
+    &state_index,
+    &byte_offset,
+    &pattern_index,
+    NULL
+  );
+  if (!found || state_index == state_index_to_preserve) {
+    LOG("  ran out of capture lists");
+    return NULL;
+  }
+
+  LOG(
+    "  abandon state. index:%u, pattern:%u, offset:%u.\n",
+    state_index, pattern_index, byte_offset
+  );
+  QueryState *other_state = array_get(&self->states, state_index);
+  state->capture_list_id = other_state->capture_list_id;
+  other_state->capture_list_id = CAPTURE_LIST_NONE;
+  other_state->dead = true;
+  CaptureList *list = capture_list_pool_get_mut(
+    &self->capture_list_pool,
+    state->capture_list_id
+  );
+  array_clear(list);
+  capture_list_pool_clear_chunk_cursor(&self->capture_list_pool, state->capture_list_id);
+  return list;
 }
 
 static void ts_query_cursor__capture(

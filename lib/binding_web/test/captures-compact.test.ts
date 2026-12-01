@@ -331,23 +331,26 @@ describe('compact linear query capture serialization (S15)', () => {
 
   it('preserves predicate mask when delete() is rejected during an active query', () => {
     const q = makeQuery('(((identifier) @id) (#eq? @id "keep"))');
-    const tree = parseJs('drop; keep; drop; keep;');
+    // Enough statements to cross tree-sitter's 1,000-work progressCallback threshold.
+    const source = Array.from({ length: 1200 }, (_, i) => (i % 2 === 0 ? 'drop;' : 'keep;')).join(' ');
+    const tree = parseJs(source);
     let rejected = false;
     const first = q.captures(tree.rootNode, {
       progressCallback: () => {
-        if (!rejected) {
-          rejected = true;
-          expect(() => {
-            q.delete();
-          }).toThrow();
-        }
+        if (rejected) return false;
+        rejected = true;
+        expect(() => {
+          q.delete();
+        }).toThrow();
         return false;
       },
     });
-    expect(summarizeCaptures(first)).toEqual(['0:id@6-10', '0:id@18-22']);
+    expect(rejected).toBe(true);
+    expect(first).toHaveLength(600);
+    expect(first.every((c) => c.node.text === 'keep')).toBe(true);
     // Predicate mask must still be valid and intact on subsequent calls.
     const second = q.captures(tree.rootNode);
-    expect(summarizeCaptures(second)).toEqual(['0:id@6-10', '0:id@18-22']);
+    expect(summarizeCaptures(second)).toEqual(summarizeCaptures(first));
   });
 
   it('preserves capture-to-capture #eq?, #any-of?, #not-eq?, and properties in compact mode', () => {
