@@ -916,9 +916,11 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
       expect(scopeAtOffset(winPrec, 6)).toEqual(scopeAtOffset(fullPrec, 6));
       expect(scopeAtOffset(winPrec, 6)).toEqual(['source.ts', 'string.quoted', 'variable.other.readwrite']);
       const readSlice = vi.fn((a: number, b: number) => precSource.slice(a, b));
-      const reader = { length: precSource.length, readSlice };
+      const readLength = vi.fn(() => precSource.length);
+      const reader = { get length() { return readLength(); }, readSlice };
       const windowed = highlightTreeWithFallback(precQuery, precTree, reader, { rootScope: 'source.ts', window: winPrec.window });
       assertSameScopes(windowed, winPrec);
+      expect(readLength).toHaveBeenCalledTimes(1);
       expect(readSlice.mock.calls).toEqual([[6, 10]]);
 
       expect(() => highlightTreeWithFallback(query, tree, source, {

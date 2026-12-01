@@ -209,12 +209,12 @@ function compareCapture(a: CaptureSpan, b: CaptureSpan): number {
 }
 
 function collectLineSeparators(
-  source: string | ScopeSourceReader, window: ScopeWindow, boundaries: Set<number>,
+  source: string | ScopeSourceReader, sourceLength: number, window: ScopeWindow, boundaries: Set<number>,
 ): Map<number, number> {
   const offset = typeof source === 'string' ? 0 : window.start;
-  const end = Math.min(source.length, window.end + 1);
-  const text = typeof source === 'string' ? source : source.readSlice(offset, end);
-  if (typeof source !== 'string' && (typeof text !== 'string' || text.length !== end - offset)) {
+  const readEnd = Math.min(sourceLength, window.end + 1);
+  const text = typeof source === 'string' ? source : source.readSlice(offset, readEnd);
+  if (typeof source !== 'string' && (typeof text !== 'string' || text.length !== readEnd - offset)) {
     throw new RangeError('Invalid fallback UTF-16 window source');
   }
   const separators = new Map<number, number>();
@@ -228,7 +228,7 @@ function collectLineSeparators(
       cursor++;
       continue;
     }
-    if (code === 13 && cursor + 1 < end && text.charCodeAt(cursor + 1 - offset) === 10) {
+    if (code === 13 && cursor + 1 < readEnd && text.charCodeAt(cursor + 1 - offset) === 10) {
       const end = Math.min(window.end, cursor + 2);
       separators.set(cursor, end);
       boundaries.add(cursor);
@@ -391,7 +391,7 @@ export function highlightTreeWithFallback(
     scopeIds,
     boundaries,
   );
-  const separators = collectLineSeparators(source, window, boundaries);
+  const separators = collectLineSeparators(source, sourceLength, window, boundaries);
   const points = Array.from(boundaries);
   points.sort((a, b) => a - b);
   const paths: (readonly number[])[] = [Object.freeze([]), Object.freeze([0])];

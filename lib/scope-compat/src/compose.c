@@ -3,18 +3,11 @@
 #include <string.h>
 
 static int compare_u32(uint32_t a, uint32_t b) { return (a > b) - (a < b); }
-static int node_span_order(TSNode a, TSNode b) {
-  int order = compare_u32(ts_node_start_byte(a), ts_node_start_byte(b));
-  if (!order) order = compare_u32(ts_node_end_byte(b), ts_node_end_byte(a));
-  return order;
-}
-
 static int interval_order(const void *left, const void *right) {
   const ScInterval *a = left, *b = right;
   int order = compare_u32(a->logical_from, b->logical_from);
   if (!order) order = compare_u32(b->logical_to, a->logical_to);
   if (!order) order = compare_u32(a->kind, b->kind);
-  if (!order && a->kind == SC_NODE_INTERVAL && b->kind == SC_NODE_INTERVAL) order = node_span_order(a->node, b->node);
   if (!order) order = compare_u32(a->nest, b->nest);
   if (!order) order = compare_u32(a->pattern, b->pattern);
   if (!order) order = compare_u32(a->capture, b->capture);

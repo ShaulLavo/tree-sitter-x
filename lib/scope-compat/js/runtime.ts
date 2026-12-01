@@ -443,9 +443,9 @@ export class ScopeCompat implements ThemeHost {
     const run: WindowRun = {
       pack, packPtr, treePtr, sourceLength, window,
       limits: {
-        matchLimit: u32(options?.limits?.matchLimit ?? 2_048),
-        maxIntervals: u32(options?.limits?.maxIntervals ?? 16_384),
-        maxSegments: u32(options?.limits?.maxSegments ?? 32_768),
+        matchLimit: u32(options?.limits?.matchLimit ?? 0),
+        maxIntervals: u32(options?.limits?.maxIntervals ?? 0),
+        maxSegments: u32(options?.limits?.maxSegments ?? 0),
       },
     };
     const assertSourceUnchanged = () => {
