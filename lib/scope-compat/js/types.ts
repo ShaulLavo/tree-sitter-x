@@ -80,6 +80,11 @@ export interface ScopeWindow {
   readonly end: number;
 }
 
+export interface ScopeSourceReader {
+  readonly length: number;
+  readSlice(start: number, end: number): string;
+}
+
 export interface ScopeLimits {
   readonly matchLimit?: number;
   readonly maxIntervals?: number;

@@ -4,11 +4,15 @@ import {
   DEFAULT_THEME_OWNED_BYTES,
   DEFAULT_THEME_PACKET_BYTES,
   DEFAULT_THEME_TRIE_NODES,
+  NEED_SPANS,
+  SCOPE_SPAN_BYTES,
   address,
   checkSourceSpan,
   checkSpan,
+  decodeMissingSpans,
   decodeScopeResult,
   readCString,
+  scopeResultHeader,
   u32,
   validateScopeLayout,
   validateThemeLayout,
@@ -22,6 +26,8 @@ import type {
   HighlightOptions,
   PackDefinition,
   ScopeResult,
+  ScopeLimits,
+  ScopeSourceReader,
   ScopeWindow,
   TreeSitterBinding,
   TreeSitterLanguage,
@@ -31,6 +37,83 @@ import type {
 } from './types.ts';
 
 const encoder = new TextEncoder();
+const MAX_WINDOW_SCRATCH_BYTES = 256 * 1024;
+
+interface SourceSpan extends ScopeWindow {
+  readonly text: string;
+}
+
+interface WindowRun {
+  readonly pack: ScopePack;
+  readonly packPtr: number;
+  readonly treePtr: number;
+  readonly sourceLength: number;
+  readonly window: ScopeWindow;
+  readonly limits: Required<ScopeLimits>;
+}
+
+type WindowPass =
+  | { readonly kind: 'complete'; readonly result: ScopeResult }
+  | { readonly kind: 'missing'; readonly ranges: readonly ScopeWindow[] };
+
+function highlightWindow(sourceLength: number, requested?: ScopeWindow): ScopeWindow {
+  const start = requested ? u32(requested.start) : 0;
+  const end = requested ? u32(requested.end) : sourceLength;
+  if (start > end || end > sourceLength) {
+    throw new RangeError(`Invalid highlight window [${start}, ${end}) for length ${sourceLength}`);
+  }
+  return Object.freeze({ start, end });
+}
+
+function readSourceSpan(read: ScopeSourceReader['readSlice'], start: number, end: number): string {
+  const text = read(start, end);
+  if (typeof text !== 'string' || text.length !== end - start) {
+    throw new RangeError(`readSlice did not return ${end - start} UTF-16 units for [${start}, ${end})`);
+  }
+  return text;
+}
+
+function mergeSourceRanges(window: ScopeWindow, missing: readonly ScopeWindow[]): ScopeWindow[] {
+  const ranges = missing.concat(window);
+  ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: ScopeWindow[] = [];
+  for (const range of ranges) {
+    const last = merged.at(-1);
+    if (!last || last.end < range.start) {
+      merged.push(range);
+      continue;
+    }
+    if (last.end < range.end) merged[merged.length - 1] = { start: last.start, end: range.end };
+  }
+  return merged;
+}
+
+function readMergedSpan(
+  read: ScopeSourceReader['readSlice'],
+  { start, end }: ScopeWindow,
+  first: SourceSpan,
+): SourceSpan {
+  if (end <= first.start || start >= first.end) return { start, end, text: readSourceSpan(read, start, end) };
+  const prefix = start < first.start ? readSourceSpan(read, start, first.start) : '';
+  const suffix = end > first.end ? readSourceSpan(read, first.end, end) : '';
+  return { start, end, text: prefix + first.text + suffix };
+}
+
+function writeSpans(heap: Uint8Array, pointer: number, spans: readonly SourceSpan[]): void {
+  const tableBytes = checkSpan(heap, pointer, spans.length, SCOPE_SPAN_BYTES);
+  const view = new DataView(heap.buffer, heap.byteOffset, heap.byteLength);
+  let descriptor = pointer;
+  let units = pointer + tableBytes;
+  for (const span of spans) {
+    checkSpan(heap, units, span.text.length, 2, 2);
+    view.setUint32(descriptor, span.start, true);
+    view.setUint32(descriptor + 4, span.end, true);
+    view.setUint32(descriptor + 8, units, true);
+    for (let i = 0; i < span.text.length; i++) view.setUint16(units + i * 2, span.text.charCodeAt(i), true);
+    descriptor += SCOPE_SPAN_BYTES;
+    units += span.text.length * 2;
+  }
+}
 
 function internalAddress(target: object, label: string): number {
   const pointer = address((target as Record<PropertyKey, unknown>)[0]);
@@ -101,6 +184,9 @@ export class ScopePack {
 export class ScopeCompat implements ThemeHost {
   readonly #binding: TreeSitterBinding;
   readonly #exports: Record<PropertyKey, unknown>;
+  #windowScratch: { readonly pointer: number; readonly size: number } | undefined;
+  #windowScratchInUse = false;
+  #disposed = false;
 
   private constructor(binding: TreeSitterBinding, exports: Record<PropertyKey, unknown>) {
     this.#binding = binding;
@@ -143,17 +229,64 @@ export class ScopeCompat implements ThemeHost {
     return this.number('scope_compat_live_allocations');
   }
 
-  withBytes<T>(bytes: Uint8Array, action: (pointer: number, length: number) => T): T {
-    const pointer = this.number('scope_compat_bytes_new', [bytes.length]);
+  get disposed(): boolean {
+    return this.#disposed;
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    if (!this.#windowScratchInUse) this.freeWindowScratch();
+  }
+
+  private assertOpen(): void {
+    if (this.#disposed) throw new Error('Disposed ScopeCompat');
+  }
+
+  private freeWindowScratch(): void {
+    if (!this.#windowScratch) return;
+    const { pointer } = this.#windowScratch;
+    this.#windowScratch = undefined;
+    this.call('scope_compat_bytes_delete', [pointer]);
+  }
+
+  private allocateScratch(size: number): number {
+    const pointer = this.number('scope_compat_bytes_new', [size]);
     if (!pointer) throw new ScopeCompatError('Native scratch allocation failed', 4, 0);
+    return pointer;
+  }
+
+  private withTemporaryScratch<T>(size: number, action: (pointer: number) => T): T {
+    const pointer = this.allocateScratch(size);
     try {
+      return action(pointer);
+    } finally {
+      this.call('scope_compat_bytes_delete', [pointer]);
+    }
+  }
+
+  private withWindowScratch<T>(size: number, action: (pointer: number) => T): T {
+    if (this.#windowScratchInUse || size > MAX_WINDOW_SCRATCH_BYTES) return this.withTemporaryScratch(size, action);
+    this.#windowScratchInUse = true;
+    try {
+      if (!this.#windowScratch || this.#windowScratch.size < size) {
+        this.freeWindowScratch();
+        this.#windowScratch = { pointer: this.allocateScratch(size), size };
+      }
+      return action(this.#windowScratch.pointer);
+    } finally {
+      this.#windowScratchInUse = false;
+      if (this.#disposed) this.freeWindowScratch();
+    }
+  }
+
+  withBytes<T>(bytes: Uint8Array, action: (pointer: number, length: number) => T): T {
+    this.assertOpen();
+    return this.withTemporaryScratch(bytes.length, pointer => {
       const heap = this.heap();
       checkSpan(heap, pointer, bytes.length, 1, 1);
       heap.set(bytes, pointer);
       return action(pointer, bytes.length);
-    } finally {
-      this.call('scope_compat_bytes_delete', [pointer]);
-    }
+    });
   }
 
   private withString<T>(text: string, action: (pointer: number, length: number) => T): T {
@@ -242,6 +375,7 @@ export class ScopeCompat implements ThemeHost {
     buffer: TreeSitterTextBuffer,
     options?: HighlightOptions,
   ): ScopeResult {
+    this.assertOpen();
     if (!pack.ownedBy(this)) throw new Error('ScopePack belongs to a different ScopeCompat instance');
     const packPtr = pack.pointer();
     const treePtr = internalAddress(tree, 'Tree');
@@ -250,12 +384,7 @@ export class ScopeCompat implements ThemeHost {
     if (internalProperty(tree, 'textCallback') !== buffer.read) throw new Error('Tree was not parsed from this TextBuffer');
     const sourceLength = u32(buffer.length);
     checkSourceSpan(this.heap(), bufferPtr, sourceLength);
-    const window: ScopeWindow = options?.window
-      ? Object.freeze({ start: u32(options.window.start), end: u32(options.window.end) })
-      : Object.freeze({ start: 0, end: sourceLength });
-    if (window.start > window.end || window.end > sourceLength) {
-      throw new RangeError(`Invalid highlight window [${window.start}, ${window.end}) for length ${sourceLength}`);
-    }
+    const window = highlightWindow(sourceLength, options?.window);
     const limits = options?.limits;
     const resultPtr = this.number('scope_compat_run', [
       packPtr,
@@ -284,7 +413,87 @@ export class ScopeCompat implements ThemeHost {
     }
   }
 
+  /** Highlights a window using the UTF-16 source of an existing tree. Keep the tree and handles alive throughout readSlice. */
+  highlightTreeWindow(
+    pack: ScopePack,
+    tree: TreeSitterTree,
+    sourceLength: number,
+    readSlice: ScopeSourceReader['readSlice'],
+    options?: HighlightOptions,
+  ): ScopeResult {
+    this.assertOpen();
+    if (!pack.ownedBy(this)) throw new Error('ScopePack belongs to a different ScopeCompat instance');
+    const packPtr = pack.pointer();
+    const treePtr = internalAddress(tree, 'Tree');
+    if (tree.language !== pack.language) throw new Error('Tree language does not match ScopePack language');
+    if (u32(sourceLength) > 0x7fffffff) throw new RangeError('Invalid UTF-16 source length');
+    const window = highlightWindow(sourceLength, options?.window);
+    if (window.start === window.end) {
+      return Object.freeze({
+        sourceLength, window, scopes: pack.scopes, segments: new Uint32Array(0),
+        paths: Object.freeze([Object.freeze([])]),
+      });
+    }
+    if (typeof this.#exports.scope_compat_run_spans !== 'function') {
+      throw new Error('Loaded scope-compat does not support highlightTreeWindow');
+    }
+    const root = tree.rootNode;
+    const rootStart = root.startIndex;
+    const rootEnd = root.endIndex;
+    const run: WindowRun = {
+      pack, packPtr, treePtr, sourceLength, window,
+      limits: {
+        matchLimit: u32(options?.limits?.matchLimit ?? 0),
+        maxIntervals: u32(options?.limits?.maxIntervals ?? 0),
+        maxSegments: u32(options?.limits?.maxSegments ?? 0),
+      },
+    };
+    const assertSourceUnchanged = () => {
+      this.assertOpen();
+      if (pack.pointer() !== packPtr || internalAddress(tree, 'Tree') !== treePtr || tree.language !== pack.language) {
+        throw new Error('ScopePack or tree changed inside readSlice');
+      }
+      const current = tree.rootNode;
+      if (current.startIndex !== rootStart || current.endIndex !== rootEnd) throw new Error('Tree was edited inside readSlice');
+    };
+    const end = Math.min(sourceLength, window.end + 1);
+    const first = { start: window.start, end, text: readSourceSpan(readSlice, window.start, end) };
+    assertSourceUnchanged();
+    const pass = this.runWindow(run, [first]);
+    if (pass.kind === 'complete') return pass.result;
+    const spans = mergeSourceRanges(first, pass.ranges).map(range => readMergedSpan(readSlice, range, first));
+    assertSourceUnchanged();
+    const retry = this.runWindow(run, spans);
+    if (retry.kind === 'complete') return retry.result;
+    throw new ScopeCompatError('Native scope pass requested more source after retry', 3, 0);
+  }
+
+  private runWindow(run: WindowRun, spans: readonly SourceSpan[]): WindowPass {
+    const { pack, packPtr, treePtr, sourceLength, window, limits } = run;
+    const bytes = spans.reduce((total, span) => total + span.text.length * 2, spans.length * SCOPE_SPAN_BYTES);
+    return this.withWindowScratch(bytes, pointer => {
+      writeSpans(this.heap(), pointer, spans);
+      const resultPtr = this.number('scope_compat_run_spans', [
+        packPtr, treePtr, sourceLength, pointer, spans.length, 1, window.start, window.end,
+        limits.matchLimit, limits.maxIntervals, limits.maxSegments,
+      ]);
+      try {
+        const header = scopeResultHeader(this.heap(), resultPtr, window);
+        if (header[1] === NEED_SPANS) {
+          const count = this.number('scope_compat_result_missing_span_count', [resultPtr]);
+          const missing = this.number('scope_compat_result_missing_spans', [resultPtr]);
+          return { kind: 'missing', ranges: decodeMissingSpans(this.heap(), missing, count, sourceLength) };
+        }
+        const decoded = decodeScopeResult(this.heap(), resultPtr, window, pack.scopes.length);
+        return { kind: 'complete', result: Object.freeze({ sourceLength, window, scopes: pack.scopes, ...decoded }) };
+      } finally {
+        if (resultPtr) this.call('scope_compat_result_delete', [resultPtr]);
+      }
+    });
+  }
+
   createSession(pack: ScopePack, languageId = pack.languageId): ScopeHighlightSession {
+    this.assertOpen();
     if (!pack.ownedBy(this)) throw new Error('ScopePack belongs to a different ScopeCompat instance');
     return new ScopeHighlightSession(this, pack, languageId);
   }

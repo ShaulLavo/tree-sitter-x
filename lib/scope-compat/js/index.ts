@@ -15,6 +15,7 @@ export type {
   ScopeCompatErrorReason,
   ScopeLimits,
   ScopeResult,
+  ScopeSourceReader,
   ScopeWindow,
   SessionChange,
   SessionInvalidation,

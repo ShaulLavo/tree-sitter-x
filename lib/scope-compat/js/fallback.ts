@@ -3,6 +3,7 @@ import { ScopeCompatError } from './types.ts';
 import type {
   FallbackHighlightOptions,
   ScopeResult,
+  ScopeSourceReader,
   ScopeWindow,
   TreeSitterCapture,
   TreeSitterCaptureRange,
@@ -207,11 +208,19 @@ function compareCapture(a: CaptureSpan, b: CaptureSpan): number {
   return a.from - b.from || a.origFrom - b.origFrom || b.origTo - a.origTo || a.pattern - b.pattern || a.ordinal - b.ordinal;
 }
 
-function collectLineSeparators(source: string, window: ScopeWindow, boundaries: Set<number>): Map<number, number> {
+function collectLineSeparators(
+  source: string | ScopeSourceReader, sourceLength: number, window: ScopeWindow, boundaries: Set<number>,
+): Map<number, number> {
+  const offset = typeof source === 'string' ? 0 : window.start;
+  const readEnd = Math.min(sourceLength, window.end + 1);
+  const text = typeof source === 'string' ? source : source.readSlice(offset, readEnd);
+  if (typeof source !== 'string' && (typeof text !== 'string' || text.length !== readEnd - offset)) {
+    throw new RangeError('Invalid fallback UTF-16 window source');
+  }
   const separators = new Map<number, number>();
   let cursor = window.start;
   while (cursor < window.end) {
-    const code = source.charCodeAt(cursor);
+    const code = text.charCodeAt(cursor - offset);
     if (code === 10) {
       separators.set(cursor, cursor + 1);
       boundaries.add(cursor);
@@ -219,7 +228,7 @@ function collectLineSeparators(source: string, window: ScopeWindow, boundaries: 
       cursor++;
       continue;
     }
-    if (code === 13 && cursor + 1 < source.length && source.charCodeAt(cursor + 1) === 10) {
+    if (code === 13 && cursor + 1 < readEnd && text.charCodeAt(cursor + 1 - offset) === 10) {
       const end = Math.min(window.end, cursor + 2);
       separators.set(cursor, end);
       boundaries.add(cursor);
@@ -343,7 +352,7 @@ function buildActivePath(
 export function highlightTreeWithFallback(
   query: TreeSitterQuery,
   tree: TreeSitterTree,
-  source: string,
+  source: string | ScopeSourceReader,
   options: FallbackHighlightOptions,
 ): ScopeResult {
   const sourceLength = u32(source.length);
@@ -382,7 +391,7 @@ export function highlightTreeWithFallback(
     scopeIds,
     boundaries,
   );
-  const separators = collectLineSeparators(source, window, boundaries);
+  const separators = collectLineSeparators(source, sourceLength, window, boundaries);
   const points = Array.from(boundaries);
   points.sort((a, b) => a - b);
   const paths: (readonly number[])[] = [Object.freeze([]), Object.freeze([0])];

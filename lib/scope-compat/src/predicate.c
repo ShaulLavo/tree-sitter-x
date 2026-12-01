@@ -33,88 +33,147 @@ uint32_t sc_text_decode(const char *input, uint32_t length, ScText *out) {
   return SCOPE_COMPAT_OK;
 }
 
-static ScText node_text(TSNode node, const uint16_t *source) {
-  uint32_t start = ts_node_start_byte(node) / 2;
-  return (ScText){.text = (uint16_t *)(source + start), .length = ts_node_end_byte(node) / 2 - start};
+typedef struct { uint32_t start, end; } ScTextRange;
+
+static ScTextRange node_range(TSNode node) {
+  return (ScTextRange){ts_node_start_byte(node) / 2, ts_node_end_byte(node) / 2};
 }
 
-static bool equal(ScText a, ScText b) {
-  return a.length == b.length && (!a.length || !memcmp(a.text, b.text, (size_t)a.length * 2));
+static uint32_t range_length(ScTextRange range) {
+  return range.end - range.start;
 }
 
-static bool membership(const ScopeCompatPack *p, const ScMembership *op, ScText text) {
+static ScTruth compare_literal(const ScSource *source, ScTextRange range, ScText literal, bool positive) {
+  if (range_length(range) != literal.length) return !positive;
+  if (!literal.length) return positive;
+  const uint16_t *units = sc_source_read(source, range.start, range.end);
+  if (!units) return SC_PRED_UNKNOWN;
+  return (!memcmp(units, literal.text, (size_t)literal.length * 2)) == positive;
+}
+
+static ScTruth compare_ranges(const ScSource *source, ScTextRange left, ScTextRange right, bool positive) {
+  uint32_t length = range_length(left);
+  if (length != range_length(right)) return !positive;
+  if (!length) return positive;
+  const uint16_t *a = sc_source_read(source, left.start, left.end);
+  const uint16_t *b = sc_source_read(source, right.start, right.end);
+  if (!a || !b) return SC_PRED_UNKNOWN;
+  return (!memcmp(a, b, (size_t)length * 2)) == positive;
+}
+
+static ScTruth combine(ScTruth current, ScTruth next, ScTruth decisive) {
+  if (current == SC_PRED_UNKNOWN || next == SC_PRED_UNKNOWN) return SC_PRED_UNKNOWN;
+  return next == decisive ? next : current;
+}
+
+static bool discovery_failed(const ScSource *source) {
+  return source->discovery && source->discovery->status != SCOPE_COMPAT_OK;
+}
+
+static ScTruth witness(const ScopeCompatPack *p, const ScEquality *op, const TSQueryMatch *match,
+                       ScTextRange range, const ScSource *source) {
+  const TSQueryPredicateStep *target = &op->arguments[1];
+  if (target->type == TSQueryPredicateStepTypeString) {
+    return compare_literal(source, range, p->strings[target->value_id], op->positive);
+  }
+  ScTruth result = SC_PRED_FALSE;
+  for (uint32_t i = 0; i < match->capture_count; ++i) {
+    if (match->captures[i].index != target->value_id) continue;
+    ScTruth next = compare_ranges(source, range, node_range(match->captures[i].node), op->positive);
+    result = combine(result, next, SC_PRED_TRUE);
+    if (result == SC_PRED_TRUE || discovery_failed(source)) break;
+  }
+  return result;
+}
+
+static ScTruth equality(const ScopeCompatPack *p, const ScEquality *op, const TSQueryMatch *match,
+                        const ScSource *source) {
+  ScTruth result = !op->any;
+  for (uint32_t i = 0; i < match->capture_count; ++i) {
+    if (match->captures[i].index != op->capture) continue;
+    ScTruth next = witness(p, op, match, node_range(match->captures[i].node), source);
+    result = combine(result, next, op->any);
+    if (result == op->any || discovery_failed(source)) break;
+  }
+  return result;
+}
+
+static ScTruth membership(const ScopeCompatPack *p, const ScMembership *op, ScTextRange range,
+                          const ScSource *source) {
+  const uint16_t *units = NULL;
+  uint32_t length = range_length(range);
   for (uint32_t i = 1; i < op->count; ++i) {
-    if (equal(text, p->strings[op->arguments[i].value_id])) return op->positive;
+    ScText literal = p->strings[op->arguments[i].value_id];
+    if (literal.length != length) continue;
+    if (!length) return op->positive;
+    if (!units) units = sc_source_read(source, range.start, range.end);
+    if (!units) return SC_PRED_UNKNOWN;
+    if (!memcmp(units, literal.text, (size_t)length * 2)) return op->positive;
   }
   return !op->positive;
 }
 
-static bool witness(const ScopeCompatPack *p, const ScEquality *op, const TSQueryMatch *match,
-                     ScText text, const uint16_t *source) {
-  const TSQueryPredicateStep *a = op->arguments;
-  if (a[1].type == TSQueryPredicateStepTypeString) return equal(text, p->strings[a[1].value_id]) == op->positive;
-  for (uint32_t i = 0; i < match->capture_count; ++i) {
-    if (match->captures[i].index != a[1].value_id) continue;
-    if (equal(text, node_text(match->captures[i].node, source)) == op->positive) return true;
-  }
-  return false;
-}
-
-static bool equality(const ScopeCompatPack *p, const ScEquality *op, const TSQueryMatch *match,
-                      const uint16_t *source) {
-  for (uint32_t i = 0; i < match->capture_count; ++i) {
-    if (match->captures[i].index != op->capture) continue;
-    bool found = witness(p, op, match, node_text(match->captures[i].node, source), source);
-    if (found == op->any) return op->any;
-  }
-  return !op->any;
-}
-
-static bool member_match(const ScopeCompatPack *p, const ScMembership *op, const TSQueryMatch *match,
-                          const uint16_t *source) {
+static ScTruth member_match(const ScopeCompatPack *p, const ScMembership *op, const TSQueryMatch *match,
+                            const ScSource *source) {
+  ScTruth result = SC_PRED_TRUE;
   bool seen = false;
   for (uint32_t i = 0; i < match->capture_count; ++i) {
     if (match->captures[i].index != op->capture) continue;
     seen = true;
-    if (!membership(p, op, node_text(match->captures[i].node, source))) return false;
+    ScTruth next = membership(p, op, node_range(match->captures[i].node), source);
+    result = combine(result, next, SC_PRED_FALSE);
+    if (result == SC_PRED_FALSE || discovery_failed(source)) break;
   }
-  return seen || !op->positive;
+  return seen ? result : !op->positive;
 }
 
 static bool contains(ScAsciiSet set, uint16_t unit) {
   return unit < 128 && (set.words[unit / 64] & (UINT64_C(1) << (unit % 64)));
 }
 
-static bool test_class(ScText text, const ScClass *op) {
-  if (!text.length || !contains(op->first, text.text[0])) return false;
-  for (uint32_t i = 1; i < text.length; ++i) {
-    if (!contains(op->tail, text.text[i])) return false;
+static bool test_class(const uint16_t *units, uint32_t length, const ScClass *op) {
+  if (!contains(op->first, units[0])) return false;
+  for (uint32_t i = 1; i < length; ++i) {
+    if (!contains(op->tail, units[i])) return false;
   }
   return true;
 }
 
-static bool test_prefix(ScText text, ScText prefix) {
-  return prefix.length <= text.length && (!prefix.length || !memcmp(text.text, prefix.text, (size_t)prefix.length * 2));
+static ScTruth text_test(const ScopeCompatPack *p, const ScPredicate *op, ScTextRange range,
+                         const ScSource *source) {
+  if (op->kind == SC_PREFIX) {
+    ScText literal = p->strings[op->data.prefix.literal];
+    if (literal.length > range_length(range)) return !op->data.prefix.positive;
+    range.end = range.start + literal.length;
+    return compare_literal(source, range, literal, op->data.prefix.positive);
+  }
+  const ScClass *spec = op->kind == SC_CLASS ? &op->data.text_class : &op->data.text_class_last.body;
+  uint32_t length = range_length(range);
+  if (!length) return !spec->positive;
+  const uint16_t *units = sc_source_read(source, range.start, range.end);
+  if (!units) return SC_PRED_UNKNOWN;
+  bool accepted = test_class(units, length, spec);
+  if (accepted && op->kind == SC_CLASS_LAST) accepted = contains(op->data.text_class_last.last, units[length - 1]);
+  return accepted == spec->positive;
 }
 
-static bool text_test(const ScopeCompatPack *p, const ScPredicate *op, ScText text) {
-  if (op->kind == SC_PREFIX) return test_prefix(text, p->strings[op->data.prefix.literal]) == op->data.prefix.positive;
-  if (op->kind == SC_CLASS) return test_class(text, &op->data.text_class) == op->data.text_class.positive;
-  const ScClassLast *spec = &op->data.text_class_last;
-  bool accepted = test_class(text, &spec->body) && contains(spec->last, text.text[text.length - 1]);
-  return accepted == spec->body.positive;
-}
-
-bool sc_predicate(const ScopeCompatPack *p, const ScPredicate *op, const TSQueryMatch *match,
-                   const uint16_t *source) {
+ScTruth sc_predicate(const ScopeCompatPack *p, const ScPredicate *op, const TSQueryMatch *match,
+                     const ScSource *source) {
   if (op->kind == SC_EQ) return equality(p, &op->data.equality, match, source);
   if (op->kind == SC_MEMBERSHIP) return member_match(p, &op->data.membership, match, source);
-  if (op->kind != SC_PREFIX && op->kind != SC_CLASS && op->kind != SC_CLASS_LAST) return true;
-  uint32_t capture = op->kind == SC_PREFIX ? op->data.prefix.capture :
-    op->kind == SC_CLASS ? op->data.text_class.capture : op->data.text_class_last.body.capture;
+  uint32_t capture;
+  switch (op->kind) {
+    case SC_PREFIX: capture = op->data.prefix.capture; break;
+    case SC_CLASS: capture = op->data.text_class.capture; break;
+    case SC_CLASS_LAST: capture = op->data.text_class_last.body.capture; break;
+    default: return SC_PRED_TRUE;
+  }
+  ScTruth result = SC_PRED_TRUE;
   for (uint32_t i = 0; i < match->capture_count; ++i) {
     if (match->captures[i].index != capture) continue;
-    if (!text_test(p, op, node_text(match->captures[i].node, source))) return false;
+    ScTruth next = text_test(p, op, node_range(match->captures[i].node), source);
+    result = combine(result, next, SC_PRED_FALSE);
+    if (result == SC_PRED_FALSE || discovery_failed(source)) break;
   }
-  return true;
+  return result;
 }

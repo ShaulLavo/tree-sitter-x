@@ -23,6 +23,7 @@ typedef enum {
   SCOPE_COMPAT_BUDGET = 2,      /* a declared work limit stopped the pass */
   SCOPE_COMPAT_INVALID = 3,     /* inconsistent or malformed input */
   SCOPE_COMPAT_NO_MEMORY = 4,
+  SCOPE_COMPAT_NEED_SPANS = 5,  /* provide the missing UTF-16 spans and run again */
 } ScopeCompatStatus;
 
 typedef enum {
@@ -45,9 +46,16 @@ typedef enum {
   SCOPE_COMPAT_DETAIL_MATCH_LIMIT = 22,
   SCOPE_COMPAT_DETAIL_INTERVAL_LIMIT = 23,   /* value: limit */
   SCOPE_COMPAT_DETAIL_SEGMENT_LIMIT = 24,    /* value: limit */
+  SCOPE_COMPAT_DETAIL_EXTERNAL_SPAN_LIMIT = 25,
+  SCOPE_COMPAT_DETAIL_PATH_LIMIT = 26,       /* value: limit */
 } ScopeCompatDetail;
 
 typedef struct ScopeCompatPack ScopeCompatPack; /* opaque */
+
+typedef struct {
+  uint32_t start, end;          /* UTF-16 code units, end exclusive */
+  const uint16_t *units;
+} ScopeCompatSpan;
 
 /* Fixed layout; the harness verifies it against scope_compat_layout(). */
 typedef struct {
@@ -123,6 +131,20 @@ ScopeCompatResult * scope_compat_run(const ScopeCompatPack *pack, const TSTree *
                                     uint32_t encoding, uint32_t window_start, uint32_t window_end,
                                     uint32_t match_limit, uint32_t max_intervals,
                                     uint32_t max_segments);
+
+/* Spans are sorted and non-overlapping. One span must cover the window
+ * and one lookahead unit when the window ends before source_length. */
+SC_EXPORT(scope_compat_run_spans)
+ScopeCompatResult * scope_compat_run_spans(const ScopeCompatPack *pack, const TSTree *tree,
+                                          uint32_t source_length, const ScopeCompatSpan *spans,
+                                          uint32_t span_count, uint32_t encoding,
+                                          uint32_t window_start, uint32_t window_end,
+                                          uint32_t match_limit, uint32_t max_intervals,
+                                          uint32_t max_segments);
+SC_EXPORT(scope_compat_result_missing_span_count)
+uint32_t scope_compat_result_missing_span_count(const ScopeCompatResult *result);
+SC_EXPORT(scope_compat_result_missing_spans)
+const uint32_t *scope_compat_result_missing_spans(const ScopeCompatResult *result); /* sorted start/end pairs */
 SC_EXPORT(scope_compat_result_delete)
 void scope_compat_result_delete(ScopeCompatResult *result);
 

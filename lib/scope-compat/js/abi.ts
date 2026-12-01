@@ -2,6 +2,10 @@ import { ScopeCompatError } from './types.ts';
 import type { ScopeWindow } from './types.ts';
 
 export const NONE = 0xffffffff;
+export const NEED_SPANS = 5;
+export const MAX_MISSING_SPANS = 256;
+export const MAX_MISSING_UNITS = 32_768;
+export const SCOPE_SPAN_BYTES = 12;
 export const DEFAULT_THEME_PACKET_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_THEME_COMPILE_STEPS = 4_000_000;
 export const DEFAULT_THEME_TRIE_NODES = 131_072;
@@ -152,10 +156,38 @@ function assertValidSegments(segments: Uint32Array, pathCount: number, window: S
   if (cursor !== window.end) throw new Error('Truncated native scope segment tiling');
 }
 
-export function decodeScopeResult(heap: Uint8Array, pointer: number, window: ScopeWindow, scopeCount: number): DecodedScopePass {
+export function scopeResultHeader(heap: Uint8Array, pointer: number, window: ScopeWindow): Uint32Array {
   if (!pointer) throw new ScopeCompatError('Native scope result allocation failed', 4, 0);
   const header = readU32Words(heap, pointer, 15);
   if (header[0] !== 1) throw new Error('Invalid scope-compat result ABI version');
+  if (header[4] !== window.start || header[5] !== window.end) {
+    throw new Error('Returned scope window differs from request');
+  }
+  return header;
+}
+
+export function decodeMissingSpans(
+  heap: Uint8Array, pointer: number, count: number, sourceLength: number,
+): ScopeWindow[] {
+  if (!count || count > MAX_MISSING_SPANS) throw new Error('Invalid native missing span count');
+  const words = readU32Words(heap, pointer, count * 2);
+  const ranges: ScopeWindow[] = [];
+  let previousEnd = -1;
+  let units = 0;
+  for (let i = 0; i < words.length; i += 2) {
+    const start = words[i];
+    const end = words[i + 1];
+    if (start <= previousEnd || start >= end || end > sourceLength) throw new Error('Invalid native missing span');
+    ranges.push({ start, end });
+    previousEnd = end;
+    units += end - start;
+  }
+  if (units > MAX_MISSING_UNITS) throw new Error('Invalid native missing span size');
+  return ranges;
+}
+
+export function decodeScopeResult(heap: Uint8Array, pointer: number, window: ScopeWindow, scopeCount: number): DecodedScopePass {
+  const header = scopeResultHeader(heap, pointer, window);
   if (header[1] !== 0) {
     throw new ScopeCompatError(
       `Native scope pass failed (status ${header[1]}, detail ${header[2]}, value ${header[3]})`,
@@ -163,9 +195,6 @@ export function decodeScopeResult(heap: Uint8Array, pointer: number, window: Sco
       header[2],
       header[3],
     );
-  }
-  if (header[4] !== window.start || header[5] !== window.end) {
-    throw new Error('Returned scope window differs from request');
   }
   const segCount = header[6];
   const segPtr = header[7];

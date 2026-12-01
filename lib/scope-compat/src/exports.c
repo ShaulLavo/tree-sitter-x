@@ -18,6 +18,9 @@
 #ifdef __wasm32__
 _Static_assert(sizeof(ScopeCompatResult) == 60 && _Alignof(ScopeCompatResult) == 4, "result ABI");
 _Static_assert(sizeof(ScopeCompatExplain) == 24 && _Alignof(ScopeCompatExplain) == 4, "explain ABI");
+_Static_assert(sizeof(ScopeCompatSpan) == 12 && _Alignof(ScopeCompatSpan) == 4, "span ABI");
+_Static_assert(offsetof(ScopeCompatSpan, start) == 0 && offsetof(ScopeCompatSpan, end) == 4 &&
+               offsetof(ScopeCompatSpan, units) == 8, "span offsets");
 #define CHECK_RESULT(field, index) _Static_assert(offsetof(ScopeCompatResult, field) == (index) * 4, "result offset")
 CHECK_RESULT(abi_version, 0); CHECK_RESULT(status, 1); CHECK_RESULT(detail, 2); CHECK_RESULT(detail_value, 3);
 CHECK_RESULT(window_start, 4); CHECK_RESULT(window_end, 5); CHECK_RESULT(segment_count, 6); CHECK_RESULT(segments, 7);
@@ -50,25 +53,69 @@ static void statistics(ScopeCompatResult *r, const ScCollection *c) {
   }
 }
 
-ScopeCompatResult *scope_compat_run(const ScopeCompatPack *p, const TSTree *tree,
-                                    const uint16_t *source, uint32_t length, uint32_t encoding,
-                                    uint32_t ws, uint32_t we, uint32_t match_limit,
-                                    uint32_t interval_limit, uint32_t segment_limit) {
-  ScopeCompatResult *r = sc_alloc(1, sizeof *r);
-  if (!r) return NULL;
+typedef struct {
+  ScopeCompatResult pub;
+  uint32_t missing_count;
+  uint32_t *missing_spans;
+} ScResultBox;
+
+static ScopeCompatResult *run(const ScopeCompatPack *p, const TSTree *tree, uint32_t length,
+                              const ScopeCompatSpan *spans, uint32_t span_count, uint32_t encoding,
+                              uint32_t ws, uint32_t we, uint32_t match_limit, uint32_t interval_limit,
+                              uint32_t segment_limit, uint32_t capture_budget, uint32_t path_limit) {
+  ScResultBox *box = sc_alloc(1, sizeof *box);
+  if (!box) return NULL;
+  ScopeCompatResult *r = &box->pub;
   r->abi_version = SCOPE_COMPAT_ABI_VERSION; r->window_start = ws; r->window_end = we;
-  ScCollection c = sc_collect(p, tree, source, length, encoding, ws, we, match_limit, interval_limit);
+  ScCollection c = sc_collect(p, tree, spans, span_count, length, encoding, ws, we, match_limit, interval_limit, capture_budget);
   r->status = c.status; r->detail = c.detail; r->detail_value = c.value;
-  if (c.status == SCOPE_COMPAT_OK) sc_compose(r, &c, source, length, segment_limit);
+  if (c.status == SCOPE_COMPAT_OK) sc_compose(r, &c, c.window_units, length, segment_limit, path_limit);
   if (r->status == SCOPE_COMPAT_OK) statistics(r, &c);
   else r->segment_count = 0;
+  if (r->status == SCOPE_COMPAT_NEED_SPANS) {
+    box->missing_count = c.missing_count;
+    box->missing_spans = c.missing_spans;
+  } else sc_free(c.missing_spans);
   sc_free(c.items);
   return r;
 }
 
+ScopeCompatResult *scope_compat_run(const ScopeCompatPack *p, const TSTree *tree,
+                                    const uint16_t *source, uint32_t length, uint32_t encoding,
+                                    uint32_t ws, uint32_t we, uint32_t match_limit,
+                                    uint32_t interval_limit, uint32_t segment_limit) {
+  ScopeCompatSpan span = {0, length, source};
+  return run(p, tree, length, &span, 1, encoding, ws, we, match_limit, interval_limit, segment_limit, 0, 0);
+}
+
+static uint32_t scaled_limit(uint32_t limit, uint32_t multiplier, uint32_t default_limit) {
+  if (!limit) return default_limit;
+  return limit > UINT32_MAX / multiplier ? UINT32_MAX : limit * multiplier;
+}
+
+ScopeCompatResult *scope_compat_run_spans(const ScopeCompatPack *p, const TSTree *tree,
+                                          uint32_t length, const ScopeCompatSpan *spans, uint32_t span_count,
+                                          uint32_t encoding, uint32_t ws, uint32_t we, uint32_t match_limit,
+                                          uint32_t interval_limit, uint32_t segment_limit) {
+  return run(p, tree, length, spans, span_count, encoding, ws, we,
+             match_limit ? match_limit : 2048, interval_limit ? interval_limit : 16384,
+             segment_limit ? segment_limit : 32768,
+             scaled_limit(interval_limit, 4, SC_DEFAULT_CAPTURE_BUDGET),
+             scaled_limit(segment_limit, 2, SC_DEFAULT_MAX_PATHS));
+}
+
+uint32_t scope_compat_result_missing_span_count(const ScopeCompatResult *r) {
+  return r ? ((const ScResultBox *)r)->missing_count : 0;
+}
+
+const uint32_t *scope_compat_result_missing_spans(const ScopeCompatResult *r) {
+  return r ? ((const ScResultBox *)r)->missing_spans : NULL;
+}
+
 void scope_compat_result_delete(ScopeCompatResult *r) {
   if (!r) return;
-  sc_free((void *)r->segments); sc_free((void *)r->paths); sc_free(r);
+  ScResultBox *box = (ScResultBox *)r;
+  sc_free((void *)r->segments); sc_free((void *)r->paths); sc_free(box->missing_spans); sc_free(box);
 }
 
 static void explain_record(uint32_t *output, ScInterval v) {
@@ -82,7 +129,8 @@ ScopeCompatExplain *scope_compat_explain(const ScopeCompatPack *p, const TSTree 
   ScopeCompatExplain *e = sc_alloc(1, sizeof *e);
   if (!e) return NULL;
   e->abi_version = SCOPE_COMPAT_ABI_VERSION;
-  ScCollection c = sc_collect(p, tree, source, length, encoding, ws, we, match_limit, limit);
+  ScopeCompatSpan span = {0, length, source};
+  ScCollection c = sc_collect(p, tree, &span, 1, length, encoding, ws, we, match_limit, limit, 0);
   e->status = c.status; e->detail = c.detail; e->detail_value = c.value;
   uint32_t *output = NULL;
   if (c.status == SCOPE_COMPAT_OK && c.count) output = sc_alloc(c.count, 8 * sizeof *output);
