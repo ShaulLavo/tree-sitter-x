@@ -83,14 +83,11 @@ export interface HighlightOptions {
     readonly window?: ScopeWindow;
     readonly limits?: ScopeLimits;
 }
-/** Use independent attachments only when query matches cannot depend on sibling comments or decorators outside a declaration. */
-export type LocalInvalidation = boolean | 'independent-attachments';
 export interface PackDefinition {
     readonly languageId: string;
     readonly rootScope: string;
     readonly scopeSuffix: string;
     readonly query: string;
-    readonly localInvalidation?: LocalInvalidation;
 }
 export interface ScopeResult {
     readonly sourceLength: number;
@@ -129,38 +126,14 @@ export interface VscodeThemeInput {
     readonly bg?: string;
 }
 export interface CompileThemeOptions {
-    readonly maxPacketBytes?: number;
     readonly maxSteps?: number;
     readonly maxTrieNodes?: number;
     readonly maxContextRules?: number;
     readonly maxOwnedBytes?: number;
 }
 export interface ResolveThemeOptions {
-    readonly maxPacketBytes?: number;
     readonly maxSteps?: number;
     readonly maxOutputBytes?: number;
-}
-export interface TextEdit {
-    readonly from: number;
-    readonly to: number;
-    readonly insertLength: number;
-}
-export interface SessionChange {
-    readonly edits: readonly TextEdit[];
-    readonly changedRanges: readonly TreeSitterRange[];
-    readonly source?: string;
-}
-export interface SessionInvalidation {
-    readonly mode: 'local-range' | 'full-document';
-    readonly oldRange: {
-        readonly from: number;
-        readonly to: number;
-    };
-    readonly newRange: {
-        readonly from: number;
-        readonly to: number;
-    };
-    readonly sourceLength: number;
 }
 export interface FallbackHighlightOptions {
     readonly rootScope: string;

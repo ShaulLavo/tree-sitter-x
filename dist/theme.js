@@ -1,5 +1,12 @@
-import { DEFAULT_THEME_OUTPUT_BYTES, DEFAULT_THEME_PACKET_BYTES, DEFAULT_THEME_RESOLVE_STEPS, NONE, decodeThemeResult, encodePathPacket, encodeThemePacket, } from "./abi.js";
+import { NONE } from "./abi.js";
 import { ScopeCompatError } from "./types.js";
+const DEFAULT_COMPILE_STEPS = 4_000_000;
+const DEFAULT_TRIE_NODES = 131_072;
+const DEFAULT_CONTEXT_RULES = 262_144;
+const DEFAULT_OWNED_BYTES = 32 * 1024 * 1024;
+const DEFAULT_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_PATH_CACHE_NODES = 16_384;
+const VALID_ATOM = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
 const FALLBACK_COLORS = Object.freeze({
     dark: Object.freeze({ foreground: '#bbbbbb', background: '#1e1e1e' }),
     light: Object.freeze({ foreground: '#333333', background: '#fffffe' }),
@@ -13,6 +20,27 @@ const FONT_BITS = new Map([
     ['regular', 0],
     ['none', 0],
 ]);
+const EMPTY_CONTEXTS = Object.freeze([]);
+const EMPTY_CANDIDATES = Object.freeze([]);
+const EMPTY_MAIN = Object.freeze({
+    present: 0,
+    foreground: 0,
+    background: 0,
+    fontMask: 0,
+    rule: NONE,
+    alternative: NONE,
+    depth: 0,
+    contexts: EMPTY_CONTEXTS,
+    contextSize: 0,
+});
+function chargeSteps(budget, count) {
+    if (!budget)
+        return;
+    if (count > budget.limit - budget.steps) {
+        throw new ScopeCompatError(`Theme step budget exceeded (${budget.limit})`, 2, budget.detail, budget.limit);
+    }
+    budget.steps += count;
+}
 export function parseColorRgba(value) {
     const trimmed = value.trim();
     if (!/^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.test(trimmed)) {
@@ -39,12 +67,12 @@ function parseFontStyle(value) {
 }
 function parseSelector(selector) {
     if (!selector)
-        return { tail: '', contexts: [] };
+        return { tail: null, contexts: EMPTY_CONTEXTS };
     if (/[\t\r\n]|[*|&():/]/.test(selector))
         return undefined;
     const parts = selector.split(/\s+/).filter(Boolean);
     if (parts.length === 0)
-        return { tail: '', contexts: [] };
+        return { tail: null, contexts: EMPTY_CONTEXTS };
     if (parts.includes('-'))
         return undefined;
     const tail = parts.pop();
@@ -63,8 +91,7 @@ function parseSelector(selector) {
         contexts.push({ atom: part, immediate });
         immediate = false;
     }
-    const validAtom = (value) => /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(value);
-    if (!validAtom(tail) || contexts.some(edge => !validAtom(edge.atom)))
+    if (!VALID_ATOM.test(tail) || contexts.some(edge => !VALID_ATOM.test(edge.atom)))
         return undefined;
     if (tail.split('.').some(part => part === 'hasOwnProperty' || part === '__proto__'))
         return undefined;
@@ -84,21 +111,305 @@ function extractSelectors(scope) {
     }
     return result;
 }
-function internAtom(atoms, value) {
-    const existing = atoms.get(value);
-    if (existing !== undefined)
-        return existing;
-    const id = atoms.size;
-    atoms.set(value, id);
-    return id;
-}
 function isConcreteColor(value) {
     if (typeof value !== 'string')
         return false;
     const trimmed = value.trim();
     return trimmed.length > 0 && trimmed.toLowerCase() !== 'inherit';
 }
-function appendTokenRule(atoms, rules, ruleIndex, entry, defaults) {
+function contextSizeOf(contexts) {
+    let size = contexts.length;
+    for (let i = 0; i < contexts.length; i++) {
+        if (contexts[i].immediate)
+            size++;
+    }
+    return size;
+}
+function nextContextToken(contexts, cursor) {
+    const edge = contexts[cursor.index];
+    if (!cursor.marker && edge.immediate) {
+        cursor.marker = true;
+        return '>';
+    }
+    cursor.marker = false;
+    cursor.index++;
+    return edge.atom;
+}
+function compareContexts(a, aSize, b, bSize) {
+    if (aSize !== bSize)
+        return aSize - bSize;
+    const ac = { index: 0, marker: false };
+    const bc = { index: 0, marker: false };
+    for (let i = 0; i < aSize; i++) {
+        const av = nextContextToken(a, ac);
+        const bv = nextContextToken(b, bc);
+        if (av !== bv)
+            return av < bv ? -1 : 1;
+    }
+    return 0;
+}
+function compareRules(a, b) {
+    if (a.tail !== b.tail) {
+        if (a.tail === null)
+            return -1;
+        if (b.tail === null)
+            return 1;
+        return a.tail < b.tail ? -1 : 1;
+    }
+    const ctx = compareContexts(a.contexts, a.contextSize, b.contexts, b.contextSize);
+    if (ctx !== 0)
+        return ctx;
+    if (a.rule !== b.rule)
+        return a.rule - b.rule;
+    return a.alternative - b.alternative;
+}
+function overwriteCandidate(base, rule, depth) {
+    return {
+        foreground: rule.present & 1 ? rule.foreground : base.foreground,
+        background: rule.present & 2 ? rule.background : base.background,
+        fontMask: rule.present & 4 ? rule.fontMask : base.fontMask,
+        present: base.present | rule.present,
+        rule: rule.rule,
+        alternative: rule.alternative,
+        depth,
+        contexts: base.contexts,
+        contextSize: base.contextSize,
+    };
+}
+function specificity(a, b) {
+    if (a.depth !== b.depth)
+        return a.depth - b.depth;
+    const count = Math.min(a.contexts.length, b.contexts.length);
+    for (let i = 0; i < count; i++) {
+        const diff = a.contexts[i].atom.length - b.contexts[i].atom.length;
+        if (diff !== 0)
+            return diff;
+    }
+    return a.contextSize - b.contextSize;
+}
+function scopeMatches(scopeName, atom) {
+    if (!scopeName.startsWith(atom))
+        return false;
+    return scopeName.length === atom.length || scopeName.charCodeAt(atom.length) === 46;
+}
+function consumeParent(atom, immediate, parentNames, cursor, budget) {
+    while (cursor.index >= 0) {
+        chargeSteps(budget, 1);
+        const matched = scopeMatches(parentNames[cursor.index], atom);
+        cursor.index--;
+        if (matched || immediate)
+            return matched;
+    }
+    return false;
+}
+function parentsMatch(contexts, parentNames, parentLength, budget) {
+    const cursor = { index: parentLength - 1 };
+    for (let i = 0; i < contexts.length; i++) {
+        const edge = contexts[i];
+        if (!consumeParent(edge.atom, edge.immediate, parentNames, cursor, budget))
+            return false;
+    }
+    return true;
+}
+function chargeOwnedBytes(counters, bytes) {
+    if (bytes > counters.maxOwnedBytes - counters.ownedBytes) {
+        throw new ScopeCompatError(`Theme owned memory limit exceeded (${counters.maxOwnedBytes})`, 2, 115, counters.maxOwnedBytes);
+    }
+    counters.ownedBytes += bytes;
+}
+function childTrieNode(parent, part, counters) {
+    const existing = parent.children?.get(part);
+    if (existing)
+        return existing;
+    if (counters.nodeCount >= counters.maxTrieNodes) {
+        throw new ScopeCompatError(`Theme trie node limit exceeded (${counters.maxTrieNodes})`, 2, 113, counters.maxTrieNodes);
+    }
+    const clonedContexts = parent.contexts.length;
+    if (clonedContexts > counters.maxContextRules - counters.contextCount) {
+        throw new ScopeCompatError(`Theme context rule limit exceeded (${counters.maxContextRules})`, 2, 114, counters.maxContextRules);
+    }
+    chargeSteps(counters.budget, 1 + clonedContexts);
+    chargeOwnedBytes(counters, 64 + clonedContexts * 48);
+    counters.nodeCount++;
+    counters.contextCount += clonedContexts;
+    const child = {
+        children: null,
+        main: parent.main,
+        contexts: parent.contexts,
+        ownedContexts: false,
+    };
+    if (!parent.children)
+        parent.children = new Map();
+    parent.children.set(part, child);
+    return child;
+}
+function insertContextCandidate(node, rule, depth, counters) {
+    const list = node.ownedContexts ? node.contexts : node.contexts.slice();
+    if (!node.ownedContexts) {
+        node.contexts = list;
+        node.ownedContexts = true;
+    }
+    for (let i = 0; i < list.length; i++) {
+        chargeSteps(counters.budget, 1);
+        if (compareContexts(list[i].contexts, list[i].contextSize, rule.contexts, rule.contextSize) === 0) {
+            list[i] = overwriteCandidate(list[i], rule, depth);
+            return;
+        }
+    }
+    if (counters.contextCount >= counters.maxContextRules) {
+        throw new ScopeCompatError(`Theme context rule limit exceeded (${counters.maxContextRules})`, 2, 114, counters.maxContextRules);
+    }
+    chargeSteps(counters.budget, 1);
+    chargeOwnedBytes(counters, 48);
+    counters.contextCount++;
+    const base = { ...node.main, contexts: rule.contexts, contextSize: rule.contextSize };
+    list.push(overwriteCandidate(base, rule, depth));
+}
+function insertTailRule(root, rule, counters) {
+    const tail = rule.tail;
+    let node = root;
+    let start = 0;
+    let depth = 0;
+    while (start <= tail.length) {
+        chargeSteps(counters.budget, 1);
+        const dot = tail.indexOf('.', start);
+        const end = dot < 0 ? tail.length : dot;
+        node = childTrieNode(node, tail.slice(start, end), counters);
+        depth++;
+        start = end + 1;
+    }
+    if (rule.contexts.length === 0) {
+        node.main = overwriteCandidate(node.main, rule, depth);
+        return;
+    }
+    insertContextCandidate(node, rule, depth, counters);
+}
+export function compileThemeRules(inputRules, options) {
+    const maxSteps = options?.maxSteps ?? DEFAULT_COMPILE_STEPS;
+    const maxTrieNodes = options?.maxTrieNodes ?? DEFAULT_TRIE_NODES;
+    const maxContextRules = options?.maxContextRules ?? DEFAULT_CONTEXT_RULES;
+    const maxOwnedBytes = options?.maxOwnedBytes ?? DEFAULT_OWNED_BYTES;
+    const budget = options?.maxSteps !== undefined
+        ? { steps: 0, limit: maxSteps, detail: 112 }
+        : undefined;
+    chargeSteps(budget, 1);
+    if (maxTrieNodes < 1) {
+        throw new ScopeCompatError(`Theme trie node limit exceeded (${maxTrieNodes})`, 2, 113, maxTrieNodes);
+    }
+    const counters = {
+        nodeCount: 1,
+        contextCount: 0,
+        ownedBytes: 0,
+        maxTrieNodes,
+        maxContextRules,
+        maxOwnedBytes,
+        budget,
+    };
+    chargeOwnedBytes(counters, 64 + inputRules.length * 36);
+    const rules = Array.from(inputRules, rule => ({
+        ...rule,
+        contextSize: contextSizeOf(rule.contexts),
+    }));
+    chargeSteps(budget, rules.length * 4);
+    rules.sort(compareRules);
+    const root = { children: null, main: EMPTY_MAIN, contexts: EMPTY_CANDIDATES, ownedContexts: false };
+    let defFg = 0x000000ff;
+    let defBg = 0xffffffff;
+    let defFont = 0;
+    for (let i = 0; i < rules.length; i++) {
+        chargeSteps(budget, 1);
+        const rule = rules[i];
+        if (rule.tail === null) {
+            if (rule.present & 1)
+                defFg = rule.foreground;
+            if (rule.present & 2)
+                defBg = rule.background;
+            if (rule.present & 4)
+                defFont = rule.fontMask;
+            continue;
+        }
+        insertTailRule(root, rule, counters);
+    }
+    return { root, defaults: { foreground: defFg, background: defBg, fontMask: defFont } };
+}
+function findMatchingNode(root, scopeName, budget) {
+    let node = root;
+    let start = 0;
+    while (start <= scopeName.length && node.children) {
+        chargeSteps(budget, 1);
+        const dot = scopeName.indexOf('.', start);
+        const end = dot < 0 ? scopeName.length : dot;
+        const child = node.children.get(scopeName.slice(start, end));
+        if (!child)
+            break;
+        node = child;
+        start = end + 1;
+    }
+    return node;
+}
+export function matchThemeStep(trie, scopeName, parentNames, parentLength, maxSteps) {
+    const budget = maxSteps !== undefined
+        ? { steps: 0, limit: maxSteps, detail: 116 }
+        : undefined;
+    return matchThemeStepWithBudget(trie, scopeName, parentNames, parentLength, budget);
+}
+function matchThemeStepWithBudget(trie, scopeName, parentNames, parentLength, budget) {
+    chargeSteps(budget, 1);
+    const node = findMatchingNode(trie.root, scopeName, budget);
+    let best = null;
+    const contexts = node.contexts;
+    for (let i = 0; i < contexts.length; i++) {
+        chargeSteps(budget, 1);
+        const candidate = contexts[i];
+        if (best && specificity(candidate, best) <= 0)
+            continue;
+        if (parentsMatch(candidate.contexts, parentNames, parentLength, budget))
+            best = candidate;
+    }
+    if (!best || specificity(node.main, best) > 0)
+        best = node.main;
+    return best;
+}
+export function resolveThemePathTree(trie, parents, scopeNames, options) {
+    const count = parents.length;
+    const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
+    if (count > Math.floor(maxOutputBytes / 12)) {
+        throw new ScopeCompatError(`Theme output limit exceeded (${maxOutputBytes})`, 2, 117, maxOutputBytes);
+    }
+    const budget = options?.maxSteps !== undefined
+        ? { steps: 0, limit: options.maxSteps, detail: 116 }
+        : undefined;
+    const styles = [];
+    const nameStack = [];
+    for (let i = 0; i < count; i++) {
+        chargeSteps(budget, 1);
+        if (i === 0) {
+            styles.push(Object.freeze({ ...trie.defaults }));
+            continue;
+        }
+        const parentId = parents[i];
+        const parentStyle = styles[parentId];
+        let depth = 0;
+        let cursor = parentId;
+        while (cursor > 0) {
+            nameStack[depth++] = scopeNames[cursor];
+            cursor = parents[cursor];
+        }
+        for (let left = 0, right = depth - 1; left < right; left++, right--) {
+            const swap = nameStack[left];
+            nameStack[left] = nameStack[right];
+            nameStack[right] = swap;
+        }
+        const matched = matchThemeStepWithBudget(trie, scopeNames[i], nameStack, depth, budget);
+        styles.push(Object.freeze({
+            foreground: matched.present & 1 ? matched.foreground : parentStyle.foreground,
+            background: matched.present & 2 ? matched.background : parentStyle.background,
+            fontMask: matched.present & 4 ? matched.fontMask : parentStyle.fontMask,
+        }));
+    }
+    return Object.freeze(styles);
+}
+function appendTokenRule(rules, ruleIndex, entry) {
     const settings = entry.settings;
     if (!settings)
         return;
@@ -117,14 +428,9 @@ function appendTokenRule(atoms, rules, ruleIndex, entry, defaults) {
         const parsed = parseSelector(selector);
         if (!parsed)
             continue;
-        const isGlobal = !parsed.tail && parsed.contexts.length === 0;
-        if (isGlobal && hasFg)
-            defaults.foreground = fg;
-        if (isGlobal && hasBg)
-            defaults.background = bg;
         rules.push({
-            tail: parsed.tail ? internAtom(atoms, parsed.tail) : NONE,
-            contexts: parsed.contexts.map(edge => ({ atom: internAtom(atoms, edge.atom), immediate: edge.immediate })),
+            tail: parsed.tail,
+            contexts: parsed.contexts,
             rule: ruleIndex,
             alternative: alternative++,
             present,
@@ -166,62 +472,38 @@ function mergeThemeLayers(layers) {
         tokenColors,
     };
 }
-export function buildThemePacket(input, maxPacketBytes = DEFAULT_THEME_PACKET_BYTES) {
+function parseVscodeRules(input) {
     const layers = Array.isArray(input) ? input : [input];
     if (layers.length === 0)
         throw new ScopeCompatError('At least one theme layer is required', 3, 100);
     const merged = mergeThemeLayers(layers);
-    const defaults = {
-        foreground: parseColorRgba(merged.defaultForeground),
-        background: parseColorRgba(merged.defaultBackground),
-    };
-    const atoms = new Map();
     const rules = [{
-            tail: NONE,
-            contexts: [],
+            tail: null,
+            contexts: EMPTY_CONTEXTS,
             rule: 0,
             alternative: 0,
             present: 3,
-            foreground: defaults.foreground,
-            background: defaults.background,
+            foreground: parseColorRgba(merged.defaultForeground),
+            background: parseColorRgba(merged.defaultBackground),
             fontMask: 0,
         }];
     let ruleIndex = 1;
     for (const entry of merged.tokenColors) {
         const before = rules.length;
-        appendTokenRule(atoms, rules, ruleIndex, entry, defaults);
+        appendTokenRule(rules, ruleIndex, entry);
         if (rules.length > before)
             ruleIndex++;
     }
-    return {
-        packet: encodeThemePacket(Array.from(atoms.keys()), rules, maxPacketBytes),
-        defaultForegroundRgba: defaults.foreground,
-        defaultBackgroundRgba: defaults.background,
-    };
+    return rules;
 }
-function buildCompactStyledResult(result, pathIds, foregrounds, backgrounds, fontMasks, defaultForegroundRgba, defaultBackgroundRgba) {
-    const styleKeyToId = new Map();
-    const styleFg = [];
-    const styleBg = [];
-    const styleFont = [];
-    const pathToStyle = new Uint32Array(pathIds.length);
-    for (let i = 0; i < pathIds.length; i++) {
-        const nativeId = pathIds[i];
-        const fg = foregrounds[nativeId] ?? 0;
-        const bg = backgrounds[nativeId] ?? 0;
-        const font = fontMasks[nativeId] ?? 0;
-        const key = `${fg}:${bg}:${font}`;
-        let styleId = styleKeyToId.get(key);
-        if (styleId === undefined) {
-            styleId = styleFg.length;
-            styleKeyToId.set(key, styleId);
-            styleFg.push(fg);
-            styleBg.push(bg);
-            styleFont.push(font);
-        }
-        pathToStyle[i] = styleId;
+function validScopeName(scopes, scopeId) {
+    const name = scopes[scopeId];
+    if (!name || /[\x00-\x20\x7f]/.test(name)) {
+        throw new ScopeCompatError(`Invalid scope name at index ${scopeId}`, 3, 105, scopeId);
     }
-    const src = result.segments;
+    return name;
+}
+function coalesceSegments(src, pathToStyle) {
     const out = new Uint32Array(src.length);
     let write = 0;
     for (let i = 0; i < src.length; i += 3) {
@@ -236,68 +518,208 @@ function buildCompactStyledResult(result, pathIds, foregrounds, backgrounds, fon
         out[write++] = to;
         out[write++] = styleId;
     }
-    return Object.freeze({
-        sourceLength: result.sourceLength,
-        window: result.window,
-        segments: write === out.length ? out : out.subarray(0, write).slice(),
-        foregroundRgba: Uint32Array.from(styleFg),
-        backgroundRgba: Uint32Array.from(styleBg),
-        fontMask: Uint8Array.from(styleFont),
-        defaultForegroundRgba,
-        defaultBackgroundRgba,
-    });
+    return write === out.length ? out : out.subarray(0, write).slice();
+}
+function prefixTreeCount(paths, scopes) {
+    if (paths.length === 0)
+        return 0;
+    const prefixes = new Map();
+    let count = 1;
+    for (let i = 0; i < paths.length; i++) {
+        const path = paths[i];
+        let parent = 0;
+        for (let j = 0; j < path.length; j++) {
+            const name = validScopeName(scopes, path[j]);
+            const key = `${parent}\0${name}`;
+            let id = prefixes.get(key);
+            if (id === undefined) {
+                id = count++;
+                prefixes.set(key, id);
+            }
+            parent = id;
+        }
+    }
+    return count;
 }
 export class ScopeTheme {
-    #host;
-    #pointer;
+    #trie;
     defaultForegroundRgba;
     defaultBackgroundRgba;
-    #cache = new WeakMap();
-    constructor(host, pointer, defaultForegroundRgba, defaultBackgroundRgba) {
-        this.#host = host;
-        this.#pointer = pointer;
-        this.defaultForegroundRgba = defaultForegroundRgba;
-        this.defaultBackgroundRgba = defaultBackgroundRgba;
+    #cacheRoot;
+    #cacheSize = 0;
+    #resultCache = new WeakMap();
+    #disposed = false;
+    constructor(trie) {
+        this.#trie = trie;
+        this.defaultForegroundRgba = trie.defaults.foreground;
+        this.defaultBackgroundRgba = trie.defaults.background;
+        this.#cacheRoot = {
+            foreground: trie.defaults.foreground,
+            background: trie.defaults.background,
+            fontMask: trie.defaults.fontMask,
+            children: null,
+        };
+    }
+    static compile(input, options) {
+        return new ScopeTheme(compileThemeRules(parseVscodeRules(input), options));
     }
     get disposed() {
-        return this.#pointer === 0;
+        return this.#disposed;
     }
     resolve(result, options) {
-        if (!this.#pointer)
+        if (this.#disposed)
             throw new Error('Deleted ScopeTheme');
         const useCache = !options;
         if (useCache) {
-            const cached = this.#cache.get(result);
+            const cached = this.#resultCache.get(result);
             if (cached)
                 return cached;
         }
-        const maxPacketBytes = options?.maxPacketBytes ?? DEFAULT_THEME_PACKET_BYTES;
-        const maxSteps = options?.maxSteps ?? DEFAULT_THEME_RESOLVE_STEPS;
-        const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_THEME_OUTPUT_BYTES;
-        const encoded = encodePathPacket(result.paths, result.scopes, maxPacketBytes);
-        const decoded = this.#host.withBytes(encoded.bytes, (ptr, len) => {
-            const resPtr = this.#host.number('scope_compat_theme_resolve', [
-                this.#pointer, ptr, len, maxSteps, maxOutputBytes,
-            ]);
-            if (!resPtr)
-                throw new ScopeCompatError('Native theme resolve allocation failed', 4, 120);
-            try {
-                return decodeThemeResult(this.#host.heap(), resPtr, encoded.count);
-            }
-            finally {
-                this.#host.call('scope_compat_theme_result_delete', [resPtr]);
-            }
-        });
-        const styled = buildCompactStyledResult(result, encoded.pathIds, decoded.foregrounds, decoded.backgrounds, decoded.fontMasks, this.defaultForegroundRgba, this.defaultBackgroundRgba);
+        const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
+        const prefixCount = options ? prefixTreeCount(result.paths, result.scopes) : result.paths.length;
+        if (prefixCount > Math.floor(maxOutputBytes / 12)) {
+            throw new ScopeCompatError(`Theme output limit exceeded (${maxOutputBytes})`, 2, 117, maxOutputBytes);
+        }
+        const budget = options?.maxSteps !== undefined
+            ? { steps: 0, limit: options.maxSteps, detail: 116 }
+            : undefined;
+        const styled = budget
+            ? this.resolveWithBudget(result, budget)
+            : this.resolveUncached(result);
         if (useCache)
-            this.#cache.set(result, styled);
+            this.#resultCache.set(result, styled);
         return styled;
     }
-    dispose() {
-        if (!this.#pointer)
-            return;
-        const pointer = this.#pointer;
-        this.#pointer = 0;
-        this.#host.call('scope_compat_theme_delete', [pointer]);
+    resolvePathStep(parent, name, nameStack, depth) {
+        const cached = parent.children?.get(name);
+        if (cached)
+            return cached;
+        const matched = matchThemeStepWithBudget(this.#trie, name, nameStack, depth, undefined);
+        const next = {
+            foreground: matched.present & 1 ? matched.foreground : parent.foreground,
+            background: matched.present & 2 ? matched.background : parent.background,
+            fontMask: matched.present & 4 ? matched.fontMask : parent.fontMask,
+            children: null,
+        };
+        if (this.#cacheSize >= MAX_PATH_CACHE_NODES)
+            return next;
+        parent.children ??= new Map();
+        parent.children.set(name, next);
+        this.#cacheSize++;
+        return next;
     }
+    resolvePath(path, scopes, nameStack) {
+        let cache = this.#cacheRoot;
+        for (let j = 0; j < path.length; j++) {
+            const name = validScopeName(scopes, path[j]);
+            nameStack[j] = name;
+            cache = this.resolvePathStep(cache, name, nameStack, j);
+        }
+        return cache;
+    }
+    resolveWithBudget(result, budget) {
+        const { paths, scopes } = result;
+        if (paths.length === 0) {
+            return Object.freeze({
+                sourceLength: result.sourceLength,
+                window: result.window,
+                segments: new Uint32Array(0),
+                foregroundRgba: new Uint32Array(0),
+                backgroundRgba: new Uint32Array(0),
+                fontMask: new Uint8Array(0),
+                defaultForegroundRgba: this.defaultForegroundRgba,
+                defaultBackgroundRgba: this.defaultBackgroundRgba,
+            });
+        }
+        const localRoot = {
+            foreground: this.#trie.defaults.foreground,
+            background: this.#trie.defaults.background,
+            fontMask: this.#trie.defaults.fontMask,
+            children: null,
+        };
+        chargeSteps(budget, 1);
+        const styleKeyToId = new Map();
+        const styleFg = [];
+        const styleBg = [];
+        const styleFont = [];
+        const pathToStyle = new Uint32Array(paths.length);
+        const nameStack = [];
+        for (let i = 0; i < paths.length; i++) {
+            const style = this.resolveBudgetedPath(localRoot, paths[i], scopes, nameStack, budget);
+            pathToStyle[i] = internStyleId(styleKeyToId, styleFg, styleBg, styleFont, style);
+        }
+        return this.freezeStyledResult(result, pathToStyle, styleFg, styleBg, styleFont);
+    }
+    resolveBudgetedPath(root, path, scopes, nameStack, budget) {
+        let node = root;
+        for (let j = 0; j < path.length; j++) {
+            const name = validScopeName(scopes, path[j]);
+            nameStack[j] = name;
+            let next = node.children?.get(name);
+            if (!next) {
+                chargeSteps(budget, 1);
+                const matched = matchThemeStepWithBudget(this.#trie, name, nameStack, j, budget);
+                next = {
+                    foreground: matched.present & 1 ? matched.foreground : node.foreground,
+                    background: matched.present & 2 ? matched.background : node.background,
+                    fontMask: matched.present & 4 ? matched.fontMask : node.fontMask,
+                    children: null,
+                };
+                node.children ??= new Map();
+                node.children.set(name, next);
+            }
+            node = next;
+        }
+        return node;
+    }
+    resolveUncached(result) {
+        const { paths, scopes } = result;
+        const styleKeyToId = new Map();
+        const styleFg = [];
+        const styleBg = [];
+        const styleFont = [];
+        const pathToStyle = new Uint32Array(paths.length);
+        const nameStack = [];
+        for (let i = 0; i < paths.length; i++) {
+            const style = this.resolvePath(paths[i], scopes, nameStack);
+            pathToStyle[i] = internStyleId(styleKeyToId, styleFg, styleBg, styleFont, style);
+        }
+        return this.freezeStyledResult(result, pathToStyle, styleFg, styleBg, styleFont);
+    }
+    freezeStyledResult(result, pathToStyle, styleFg, styleBg, styleFont) {
+        return Object.freeze({
+            sourceLength: result.sourceLength,
+            window: result.window,
+            segments: coalesceSegments(result.segments, pathToStyle),
+            foregroundRgba: Uint32Array.from(styleFg),
+            backgroundRgba: Uint32Array.from(styleBg),
+            fontMask: Uint8Array.from(styleFont),
+            defaultForegroundRgba: this.defaultForegroundRgba,
+            defaultBackgroundRgba: this.defaultBackgroundRgba,
+        });
+    }
+    dispose() {
+        if (this.#disposed)
+            return;
+        this.#disposed = true;
+        this.#cacheRoot = {
+            foreground: this.defaultForegroundRgba,
+            background: this.defaultBackgroundRgba,
+            fontMask: 0,
+            children: null,
+        };
+        this.#cacheSize = 0;
+    }
+}
+function internStyleId(styleKeyToId, styleFg, styleBg, styleFont, style) {
+    const key = `${style.foreground}:${style.background}:${style.fontMask}`;
+    const existing = styleKeyToId.get(key);
+    if (existing !== undefined)
+        return existing;
+    const styleId = styleFg.length;
+    styleKeyToId.set(key, styleId);
+    styleFg.push(style.foreground);
+    styleBg.push(style.background);
+    styleFont.push(style.fontMask);
+    return styleId;
 }

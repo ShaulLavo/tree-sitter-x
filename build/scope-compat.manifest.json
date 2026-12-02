@@ -1,10 +1,10 @@
 {
   "abi": 1,
   "wasm": {
-    "sha256": "e3b18a4d2bdb15cc03261b198cd1a55b6ca10367853a2f7cc5d21763b59303a2",
-    "size": 40653
+    "sha256": "26feeb07e362d538b56de450f7f2c3ff9003d647ba9ad48e06d0caa582204746",
+    "size": 25416
   },
-  "compiler": "clang version 23.1.0-wasi-sdk (https://github.com/llvm/llvm-project 895aa2c896ada719451be2e3673c83da8ddf1141)\nTarget: wasm32-unknown-wasip1\nThread model: posix\nInstalledDir: /work/cache/tree-sitter/wasi-sdk/bin\nConfiguration file: /work/cache/tree-sitter/wasi-sdk/bin/clang.cfg\n",
+  "compiler": "clang version 23.1.0-wasi-sdk (https://github.com/llvm/llvm-project 895aa2c896ada719451be2e3673c83da8ddf1141)\nTarget: wasm32-unknown-wasip1\nThread model: posix\nInstalledDir: /home/runner/.cache/tree-sitter/wasi-sdk/bin\nConfiguration file: /home/runner/.cache/tree-sitter/wasi-sdk/bin/clang.cfg\n",
   "flags": [
     "--target=wasm32-wasip1",
     "-O2",
@@ -45,7 +45,7 @@
     },
     {
       "path": "crates/xtask/src/build_wasm.rs",
-      "sha256": "af1e3206a50c4e4162216be34d32e0a75f4a4d73e80306825f01b54f6d7c186c"
+      "sha256": "acd21de41b388938c7c63ad546e76953155b6f53d9d64c5a9d04a70a27eba242"
     },
     {
       "path": "crates/xtask/src/bump.rs",
@@ -108,10 +108,6 @@
       "sha256": "6a6a71475f772fe6acee869ec2288fb34755947fb14ce97f921180b19bd0cacb"
     },
     {
-      "path": "lib/scope-compat/include/scope_compat_theme.h",
-      "sha256": "24a685cb4761a2a470b277ec395291e1160354476a009d4950f9ae5639c934c5"
-    },
-    {
       "path": "lib/scope-compat/src/alloc.c",
       "sha256": "0512d582f5f4f428a28e5f8cf4df11585470802c177f2035a2a1052d1a7bb731"
     },
@@ -142,26 +138,6 @@
     {
       "path": "lib/scope-compat/src/predicate.c",
       "sha256": "3df3f8796839f380d68fd0d72c44fb707bcf4316b62f0de0f0f3b0489d3a85ad"
-    },
-    {
-      "path": "lib/scope-compat/src/theme.c",
-      "sha256": "66b507519319fb59e67adf85b0ad0c6b84937e1e54eab9d9d955d5b17ca568fe"
-    },
-    {
-      "path": "lib/scope-compat/src/theme_compile.c",
-      "sha256": "f0423f3be9670240cc7e127a145bcdebd98a96c9e3ad9df49d9c9602758dcaa5"
-    },
-    {
-      "path": "lib/scope-compat/src/theme_internal.h",
-      "sha256": "ff8201ced9804896e4e90159ef8c677ac272cc60e86502574544b0e39ab2764c"
-    },
-    {
-      "path": "lib/scope-compat/src/theme_match.c",
-      "sha256": "e4eebdcb2d3a9c87291dce12323932e4df19af9f3fb1d9dd81383b8cf9caa0ef"
-    },
-    {
-      "path": "lib/scope-compat/src/theme_packet.c",
-      "sha256": "bbc017ef48ec8ce2c33902cf725fc0482de9bcd0ca102e34a8ebdeb16e2050c9"
     },
     {
       "path": "lib/src/wasm-stdlib/imports.txt",

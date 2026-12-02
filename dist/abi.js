@@ -4,14 +4,6 @@ export const NEED_SPANS = 5;
 export const MAX_MISSING_SPANS = 256;
 export const MAX_MISSING_UNITS = 32_768;
 export const SCOPE_SPAN_BYTES = 12;
-export const DEFAULT_THEME_PACKET_BYTES = 16 * 1024 * 1024;
-export const DEFAULT_THEME_COMPILE_STEPS = 4_000_000;
-export const DEFAULT_THEME_TRIE_NODES = 131_072;
-export const DEFAULT_THEME_CONTEXT_RULES = 262_144;
-export const DEFAULT_THEME_OWNED_BYTES = 32 * 1024 * 1024;
-export const DEFAULT_THEME_RESOLVE_STEPS = 4_000_000;
-export const DEFAULT_THEME_OUTPUT_BYTES = 8 * 1024 * 1024;
-const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const diagnosticDecoder = new TextDecoder('utf-8', { fatal: false });
 const SCOPE_LAYOUT = [
@@ -19,12 +11,6 @@ const SCOPE_LAYOUT = [
     0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56,
     24, 4,
     0, 4, 8, 12, 16, 20,
-];
-const THEME_LAYOUT = [
-    30, 24, 4, 0, 4, 8, 12, 16, 20,
-    12, 4, 0, 4, 8,
-    24, 4, 0, 4, 8, 12, 16, 20,
-    24, 4, 0, 4, 8, 12, 16, 20,
 ];
 export function u32(value) {
     if (!Number.isInteger(value) || value < 0 || value > NONE) {
@@ -76,13 +62,6 @@ export function validateScopeLayout(heap, pointer) {
     for (let i = 0; i < SCOPE_LAYOUT.length; i++) {
         if (layout[i] !== SCOPE_LAYOUT[i])
             throw new Error('scope-compat ABI layout mismatch');
-    }
-}
-export function validateThemeLayout(heap, pointer) {
-    const layout = readU32Words(heap, pointer, THEME_LAYOUT.length);
-    for (let i = 0; i < THEME_LAYOUT.length; i++) {
-        if (layout[i] !== THEME_LAYOUT[i])
-            throw new Error('scope-compat theme ABI layout mismatch');
     }
 }
 function decodePaths(data, count, scopeCount) {
@@ -160,161 +139,4 @@ export function decodeScopeResult(heap, pointer, window, scopeCount) {
     const paths = decodePaths(readU32Words(heap, pathPtr, pathCount * 2), pathCount, scopeCount);
     assertValidSegments(segments, paths.length, window);
     return { segments, paths };
-}
-function writeWords(view, offset, values) {
-    for (let i = 0; i < values.length; i++) {
-        view.setUint32(offset + i * 4, values[i], true);
-    }
-}
-function writeStringTable(view, bytes, offset, strings) {
-    let cursor = offset + strings.length * 8;
-    for (let i = 0; i < strings.length; i++) {
-        const item = strings[i];
-        writeWords(view, offset + i * 8, [cursor, item.length]);
-        bytes.set(item, cursor);
-        cursor += item.length;
-    }
-}
-export function encodeThemePacket(atoms, rules, maxBytes) {
-    const strings = atoms.map(atom => encoder.encode(atom));
-    let contextCount = 0;
-    for (const rule of rules)
-        contextCount += rule.contexts.length;
-    const rulesAt = rules.length ? 48 : 0;
-    const contextsAt = contextCount ? 48 + rules.length * 36 : 0;
-    const namesAt = 48 + rules.length * 36 + contextCount * 8;
-    const stringsAt = namesAt + atoms.length * 8;
-    let stringBytes = 0;
-    for (const item of strings)
-        stringBytes += item.length;
-    const total = stringsAt + stringBytes;
-    if (total > maxBytes) {
-        throw new ScopeCompatError(`Theme packet exceeds limit (${total} > ${maxBytes})`, 2, 119, maxBytes);
-    }
-    const bytes = new Uint8Array(total);
-    const view = new DataView(bytes.buffer);
-    writeWords(view, 0, [
-        0x31544853, 1, total,
-        rules.length, rulesAt,
-        atoms.length, atoms.length ? namesAt : 0,
-        contextCount, contextsAt,
-        stringBytes, stringBytes ? stringsAt : 0,
-        0,
-    ]);
-    let contextIndex = 0;
-    for (let i = 0; i < rules.length; i++) {
-        const rule = rules[i];
-        writeWords(view, 48 + i * 36, [
-            rule.tail,
-            rule.contexts.length ? contextIndex : 0,
-            rule.contexts.length,
-            rule.rule,
-            rule.alternative,
-            rule.present,
-            rule.foreground,
-            rule.background,
-            rule.fontMask,
-        ]);
-        for (const edge of rule.contexts) {
-            writeWords(view, contextsAt + contextIndex * 8, [edge.atom, edge.immediate ? 1 : 0]);
-            contextIndex++;
-        }
-    }
-    writeStringTable(view, bytes, namesAt, strings);
-    return bytes;
-}
-function internPath(path, scopes, names, pairs, prefixes) {
-    let parent = 0;
-    for (const scopeId of path) {
-        const name = scopes[scopeId];
-        if (!name || /[\x00-\x20\x7f]/.test(name)) {
-            throw new ScopeCompatError(`Invalid scope name at index ${scopeId}`, 3, 105, scopeId);
-        }
-        let nameId = names.get(name);
-        if (nameId === undefined) {
-            nameId = names.size;
-            names.set(name, nameId);
-        }
-        const key = `${parent}:${nameId}`;
-        const known = prefixes.get(key);
-        if (known !== undefined) {
-            parent = known;
-            continue;
-        }
-        const id = pairs.length / 2;
-        pairs.push(parent, nameId);
-        prefixes.set(key, id);
-        parent = id;
-    }
-    return parent;
-}
-export function encodePathPacket(paths, scopes, maxBytes) {
-    if (paths.length === 0) {
-        if (36 > maxBytes) {
-            throw new ScopeCompatError(`Path packet exceeds limit (36 > ${maxBytes})`, 2, 119, maxBytes);
-        }
-        const empty = new Uint8Array(36);
-        writeWords(new DataView(empty.buffer), 0, [0x31504853, 1, 36, 0, 0, 0, 0, 0, 0]);
-        return { bytes: empty, pathIds: new Uint32Array(0), count: 0 };
-    }
-    const names = new Map();
-    const pairs = [NONE, NONE];
-    const prefixes = new Map();
-    const pathIds = new Uint32Array(paths.length);
-    for (let i = 0; i < paths.length; i++) {
-        pathIds[i] = internPath(paths[i], scopes, names, pairs, prefixes);
-    }
-    const strings = Array.from(names.keys(), name => encoder.encode(name));
-    const namesAt = 36 + pairs.length * 4;
-    const stringsAt = namesAt + strings.length * 8;
-    let stringBytes = 0;
-    for (const item of strings)
-        stringBytes += item.length;
-    const total = stringsAt + stringBytes;
-    if (total > maxBytes) {
-        throw new ScopeCompatError(`Path packet exceeds limit (${total} > ${maxBytes})`, 2, 119, maxBytes);
-    }
-    const bytes = new Uint8Array(total);
-    const view = new DataView(bytes.buffer);
-    const count = pairs.length / 2;
-    writeWords(view, 0, [
-        0x31504853, 1, total,
-        names.size, names.size ? namesAt : 0,
-        count, 36,
-        stringBytes, stringBytes ? stringsAt : 0,
-    ]);
-    writeWords(view, 36, pairs);
-    writeStringTable(view, bytes, namesAt, strings);
-    return { bytes, pathIds, count };
-}
-export function decodeThemeResult(heap, pointer, expectedCount) {
-    if (!pointer)
-        throw new ScopeCompatError('Native theme resolve allocation failed', 4, 120);
-    const header = readU32Words(heap, pointer, 6);
-    if (header[0] !== 1)
-        throw new Error('Invalid theme result ABI version');
-    if (header[1] !== 0) {
-        throw new ScopeCompatError(`Native theme resolve failed (status ${header[1]}, detail ${header[2]}, value ${header[3]})`, header[1], header[2], header[3]);
-    }
-    const count = header[4];
-    const records = header[5];
-    if (count !== expectedCount || (count === 0 && records !== 0)) {
-        throw new Error('Invalid native theme result header');
-    }
-    const foregrounds = new Uint32Array(count);
-    const backgrounds = new Uint32Array(count);
-    const fontMasks = new Uint8Array(count);
-    if (count === 0)
-        return { foregrounds, backgrounds, fontMasks };
-    const raw = readU32Words(heap, records, count * 3);
-    for (let i = 0; i < count; i++) {
-        const base = i * 3;
-        const fontMask = raw[base + 2];
-        if (fontMask > 15)
-            throw new Error('Invalid native theme font mask');
-        foregrounds[i] = raw[base];
-        backgrounds[i] = raw[base + 1];
-        fontMasks[i] = fontMask;
-    }
-    return { foregrounds, backgrounds, fontMasks };
 }
