@@ -109,6 +109,25 @@ describe('cached JS TextMate theme matcher (ported theme_test controls)', () => 
     }
   });
 
+  it('caps the retained path trie when only the step limit is supplied', () => {
+    const theme = ScopeTheme.compile({});
+    const suffix = Array<number>(69).fill(0);
+    const result = {
+      sourceLength: 1,
+      window: { start: 0, end: 1 },
+      segments: Uint32Array.of(0, 1, 0),
+      paths: Array.from({ length: 10_000 }, (_, i) => [i + 1].concat(suffix)),
+      scopes: ['source.test'].concat(Array.from({ length: 10_000 }, (_, i) => `variable.v${i}`)),
+    };
+    try {
+      expect(() => theme.resolve(result, { maxSteps: 4_000_000 })).toThrow(expect.objectContaining({
+        status: 2, detail: 117, value: 8_388_608,
+      }));
+    } finally {
+      theme.dispose();
+    }
+  });
+
   it('charges specificity comparisons for candidates skipped after finding a match', () => {
     const trie = compileThemeRules(['meta.ax', 'meta.by'].map((atom, rule) => ({
       tail: 'variable',

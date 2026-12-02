@@ -517,6 +517,17 @@ function matchThemeStepWithBudget(
   return best;
 }
 
+function checkThemeOutputSize(nodes: number, maxOutputBytes: number): void {
+  if (nodes > Math.floor(maxOutputBytes / 12)) {
+    throw new ScopeCompatError(
+      `Theme output limit exceeded (${maxOutputBytes})`,
+      2,
+      117,
+      maxOutputBytes,
+    );
+  }
+}
+
 export function resolveThemePathTree(
   trie: CompiledThemeTrie,
   parents: readonly number[],
@@ -525,14 +536,7 @@ export function resolveThemePathTree(
 ): readonly ThemeEffectiveStyle[] {
   const count = parents.length;
   const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
-  if (count > Math.floor(maxOutputBytes / 12)) {
-    throw new ScopeCompatError(
-      `Theme output limit exceeded (${maxOutputBytes})`,
-      2,
-      117,
-      maxOutputBytes,
-    );
-  }
+  checkThemeOutputSize(count, maxOutputBytes);
   const budget: StepBudget = { steps: 0, limit: options?.maxSteps ?? DEFAULT_RESOLVE_STEPS, detail: 116 };
   const styles: ThemeEffectiveStyle[] = [];
   const nameStack: string[] = [];
@@ -736,26 +740,22 @@ export class ScopeTheme {
 
   resolve(result: ScopeResult, options?: ResolveThemeOptions): StyledResult {
     if (this.#disposed) throw new Error('Deleted ScopeTheme');
-    const useCache = !options || (options.maxSteps === undefined && options.maxOutputBytes === undefined);
+    const maxSteps = options?.maxSteps;
+    const explicitOutputBytes = options?.maxOutputBytes;
+    const useCache = maxSteps === undefined && explicitOutputBytes === undefined;
     if (useCache) {
       const cached = this.#resultCache.get(result);
       if (cached) return cached;
     }
-    const budget: StepBudget = { steps: 0, limit: options?.maxSteps ?? DEFAULT_RESOLVE_STEPS, detail: 116 };
-    const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
-    const prefixCount = options?.maxOutputBytes === undefined
-      ? result.paths.length
-      : prefixTreeCount(result.paths, result.scopes, budget);
-    if (prefixCount > Math.floor(maxOutputBytes / 12)) {
-      throw new ScopeCompatError(
-        `Theme output limit exceeded (${maxOutputBytes})`,
-        2,
-        117,
-        maxOutputBytes,
-      );
+    const budget: StepBudget = { steps: 0, limit: maxSteps ?? DEFAULT_RESOLVE_STEPS, detail: 116 };
+    const maxOutputBytes = explicitOutputBytes ?? DEFAULT_OUTPUT_BYTES;
+    if (explicitOutputBytes !== undefined) {
+      checkThemeOutputSize(prefixTreeCount(result.paths, result.scopes, budget), maxOutputBytes);
+    } else if (maxSteps === undefined) {
+      checkThemeOutputSize(result.paths.length, maxOutputBytes);
     }
-    const styled = options?.maxSteps !== undefined
-      ? this.resolveWithBudget(result, budget)
+    const styled = maxSteps !== undefined
+      ? this.resolveWithBudget(result, budget, maxOutputBytes)
       : this.resolveUncached(result, budget);
     if (useCache) this.#resultCache.set(result, styled);
     return styled;
@@ -800,7 +800,7 @@ export class ScopeTheme {
     return cache;
   }
 
-  private resolveWithBudget(result: ScopeResult, budget: StepBudget): StyledResult {
+  private resolveWithBudget(result: ScopeResult, budget: StepBudget, maxOutputBytes: number): StyledResult {
     const { paths, scopes } = result;
     if (paths.length === 0) {
       return Object.freeze({
@@ -814,6 +814,8 @@ export class ScopeTheme {
         defaultBackgroundRgba: this.defaultBackgroundRgba,
       });
     }
+    const output = { nodes: 1, maxBytes: maxOutputBytes };
+    checkThemeOutputSize(output.nodes, output.maxBytes);
     const localRoot: PathCacheNode = {
       foreground: this.#trie.defaults.foreground,
       background: this.#trie.defaults.background,
@@ -828,7 +830,7 @@ export class ScopeTheme {
     const pathToStyle = new Uint32Array(paths.length);
     const nameStack: string[] = [];
     for (let i = 0; i < paths.length; i++) {
-      const style = this.resolveBudgetedPath(localRoot, paths[i], scopes, nameStack, budget);
+      const style = this.resolveBudgetedPath(localRoot, paths[i], scopes, nameStack, budget, output);
       pathToStyle[i] = internStyleId(styleKeyToId, styleFg, styleBg, styleFont, style);
     }
     return this.freezeStyledResult(result, pathToStyle, styleFg, styleBg, styleFont);
@@ -840,6 +842,7 @@ export class ScopeTheme {
     scopes: readonly string[],
     nameStack: string[],
     budget: StepBudget,
+    output: { nodes: number; readonly maxBytes: number },
   ): PathCacheNode {
     chargeSteps(budget, path.length);
     let node = root;
@@ -848,6 +851,7 @@ export class ScopeTheme {
       nameStack[j] = name;
       let next = node.children?.get(name);
       if (!next) {
+        checkThemeOutputSize(++output.nodes, output.maxBytes);
         chargeSteps(budget, 1);
         const matched = matchThemeStepWithBudget(this.#trie, name, nameStack, j, budget);
         next = {
