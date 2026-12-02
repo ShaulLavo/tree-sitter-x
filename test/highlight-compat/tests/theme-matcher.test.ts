@@ -10,7 +10,172 @@ import {
   resolveThemePathTree,
 } from '../../../lib/scope-compat/dist/theme.js';
 
+function sharedPrefixFixture(prefixLength: number, pathCount: number) {
+  const prefix = Array<number>(prefixLength).fill(0);
+  return {
+    sourceLength: 1,
+    window: { start: 0, end: 1 },
+    segments: Uint32Array.of(0, 1, 0),
+    paths: Array.from({ length: pathCount }, (_, i) => prefix.concat(i + 1)),
+    scopes: ['source.test'].concat(Array.from({ length: pathCount }, (_, i) => `variable.v${i}`)),
+  };
+}
+
 describe('cached JS TextMate theme matcher (ported theme_test controls)', () => {
+  it('limits theme compilation without an explicit step budget', () => {
+    const input = {
+      tokenColors: Array.from({ length: 3_000 }, (_, i) => ({
+        scope: `meta.parent${i} variable`,
+        settings: { foreground: '#123456' },
+      })),
+    };
+    expect(() => ScopeTheme.compile(input)).toThrow(expect.objectContaining({
+      status: 2, detail: 112, value: 4_000_000,
+    }));
+    ScopeTheme.compile(input, { maxSteps: 5_000_000 }).dispose();
+  });
+
+  it('limits theme resolution without an explicit step budget', () => {
+    const theme = ScopeTheme.compile({
+      tokenColors: [{ scope: 'meta.missing variable', settings: { foreground: '#123456' } }],
+    });
+    try {
+      const result = {
+        sourceLength: 1,
+        window: { start: 0, end: 1 },
+        segments: Uint32Array.of(0, 1, 0),
+        paths: [Array<number>(3_000).fill(0)],
+        scopes: ['variable'],
+      };
+      expect(() => theme.resolve(result)).toThrow(expect.objectContaining({
+        status: 2, detail: 116, value: 4_000_000,
+      }));
+      expect(theme.resolve(result, { maxSteps: 5_000_000 }).segments).toEqual(result.segments);
+    } finally {
+      theme.dispose();
+    }
+  });
+
+  it('charges shared tokens when comparing context selectors', () => {
+    const prefix = 'meta.common '.repeat(32);
+    const input = {
+      tokenColors: Array.from({ length: 1_000 }, (_, i) => ({
+        scope: `meta.parent${i} ${prefix}variable`,
+        settings: { foreground: '#123456' },
+      })),
+    };
+    expect(() => ScopeTheme.compile(input)).toThrow(expect.objectContaining({
+      status: 2, detail: 112, value: 4_000_000,
+    }));
+    ScopeTheme.compile(input, { maxSteps: 25_000_000 }).dispose();
+  });
+
+  it('charges repeated path prefixes with implicit and explicit budgets', () => {
+    const theme = ScopeTheme.compile({});
+    const result = sharedPrefixFixture(1_999, 2_100);
+    try {
+      for (const options of [undefined, {}, { maxSteps: 4_000_000 }]) {
+        expect(() => theme.resolve(result, options)).toThrow(expect.objectContaining({
+          status: 2, detail: 116, value: 4_000_000,
+        }));
+      }
+    } finally {
+      theme.dispose();
+    }
+  });
+
+  it('resolves affordable repeated prefixes with each form of the default budget', () => {
+    const theme = ScopeTheme.compile({});
+    const input = sharedPrefixFixture(1_499, 1_400);
+    try {
+      for (const options of [undefined, {}, { maxSteps: 4_000_000 }]) {
+        expect(theme.resolve({ ...input }, options).segments).toEqual(input.segments);
+      }
+    } finally {
+      theme.dispose();
+    }
+  });
+
+  it('shares the explicit step budget between output sizing and resolution', () => {
+    const theme = ScopeTheme.compile({});
+    const result = sharedPrefixFixture(8, 8);
+    try {
+      expect(() => theme.resolve(result, { maxSteps: 130, maxOutputBytes: 1_024 })).toThrow(expect.objectContaining({
+        status: 2, detail: 116, value: 130,
+      }));
+      expect(theme.resolve(result, { maxSteps: 200, maxOutputBytes: 1_024 }).segments).toEqual(result.segments);
+    } finally {
+      theme.dispose();
+    }
+  });
+
+  it('caps the retained path trie when only the step limit is supplied', () => {
+    const theme = ScopeTheme.compile({});
+    const suffix = Array<number>(69).fill(0);
+    const result = {
+      sourceLength: 1,
+      window: { start: 0, end: 1 },
+      segments: Uint32Array.of(0, 1, 0),
+      paths: Array.from({ length: 10_000 }, (_, i) => [i + 1].concat(suffix)),
+      scopes: ['source.test'].concat(Array.from({ length: 10_000 }, (_, i) => `variable.v${i}`)),
+    };
+    try {
+      expect(() => theme.resolve(result, { maxSteps: 4_000_000 })).toThrow(expect.objectContaining({
+        status: 2, detail: 117, value: 8_388_608,
+      }));
+    } finally {
+      theme.dispose();
+    }
+  });
+
+  it('bounds the path table even when every path is empty', () => {
+    const theme = ScopeTheme.compile({});
+    const fixture = {
+      sourceLength: 1,
+      window: { start: 0, end: 1 },
+      segments: Uint32Array.of(0, 1, 0),
+      paths: Array<readonly number[]>(32).fill([]),
+      scopes: [],
+    };
+    try {
+      expect(() => theme.resolve(fixture, { maxSteps: 1 })).toThrow(expect.objectContaining({
+        status: 2, detail: 116, value: 1,
+      }));
+      expect(theme.resolve(fixture, { maxSteps: 40 }).segments).toEqual(fixture.segments);
+      expect(() => theme.resolve(fixture, { maxSteps: 40, maxOutputBytes: 12 })).toThrow(expect.objectContaining({
+        status: 2, detail: 116, value: 40,
+      }));
+
+      const oversized = { ...fixture, paths: Array<readonly number[]>(699_051).fill([]) };
+      expect(() => theme.resolve(oversized, { maxSteps: 4_000_000 })).toThrow(expect.objectContaining({
+        status: 2, detail: 117, value: 8_388_608,
+      }));
+    } finally {
+      theme.dispose();
+    }
+  });
+
+  it('charges specificity comparisons for candidates skipped after finding a match', () => {
+    const trie = compileThemeRules(['meta.ax', 'meta.by'].map((atom, rule) => ({
+      tail: 'variable',
+      contexts: Array.from({ length: 6 }, () => ({ atom, immediate: true })),
+      rule, alternative: 0, present: 1, foreground: 0x123456ff, background: 0, fontMask: 0,
+    })));
+    const parents = Array<string>(6).fill('meta.ax');
+    expect(() => matchThemeStep(trie, 'variable', parents, parents.length, 10)).toThrow(expect.objectContaining({
+      status: 2, detail: 116, value: 10,
+    }));
+    expect(matchThemeStep(trie, 'variable', parents, parents.length, 32).rule).toBe(0);
+  });
+
+  it('charges ancestry traversal in the path-tree resolver', () => {
+    const parents = Array.from({ length: 3_000 }, (_, i) => i - 1);
+    const names = Array<string>(parents.length).fill('source.test');
+    expect(() => resolveThemePathTree(compileThemeRules([]), parents, names)).toThrow(expect.objectContaining({
+      status: 2, detail: 116, value: 4_000_000,
+    }));
+  });
+
   it('handles empty themes, empty paths, and compile budget caps', () => {
     const trie = compileThemeRules([]);
     expect(resolveThemePathTree(trie, [], [], { maxSteps: 0, maxOutputBytes: 0 })).toEqual([]);
