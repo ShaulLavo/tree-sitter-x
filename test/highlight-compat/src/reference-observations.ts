@@ -48,7 +48,7 @@ export function profilePairs(profiles: readonly OracleProfileId[]): Pair[] {
 const boundaryCount = (score: { readonly referenceOnly: number; readonly candidateOnly: number }): number =>
   score.referenceOnly + score.candidateOnly
 
-export const styleValue = (style: Style): string => JSON.stringify(canonicalStyle(style))
+const styleValue = (style: Style): string => JSON.stringify(canonicalStyle(style))
 
 /** Locates offsets in a source's lines without retaining per-unit data. */
 function lineLocator(source: string): (offset: number) => { readonly line: number; readonly lineEnd: number } {

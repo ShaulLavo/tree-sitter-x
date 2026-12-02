@@ -1,0 +1,13 @@
+{
+  "name": "tree-sitter-x-quality",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check:unused": "knip --no-progress --treat-config-hints-as-errors",
+    "check:duplicates": "node scripts/quality-duplicates.ts"
+  },
+  "devDependencies": {
+    "jscpd": "5.4.1",
+    "knip": "6.41.0"
+  }
+}

@@ -11,7 +11,7 @@ import type { BaselineId, BaselineScopes, QueryEvidence } from './baselines/run.
 import { paintScopes } from './baselines/theme.ts'
 import type { StyleReference } from './baselines/theme.ts'
 
-export interface BaselineComparison {
+interface BaselineComparison {
   readonly baseline: BaselineId
   readonly reference: StyleReference
   readonly input: CorpusInput
@@ -19,12 +19,12 @@ export interface BaselineComparison {
   readonly failure?: string
 }
 
-export interface BaselineReportData {
+interface BaselineReportData {
   readonly comparisons: readonly BaselineComparison[]
   readonly queries: ReadonlyMap<string, QueryEvidence>
 }
 
-export async function baselineComparisons(root = GOLDEN_ROOT): Promise<BaselineReportData> {
+async function baselineComparisons(root = GOLDEN_ROOT): Promise<BaselineReportData> {
   const comparisons: BaselineComparison[] = []
   const queries = new Map<string, QueryEvidence>()
   for (const baseline of ['baseline:captures', 'baseline:vscode-ts'] as const) {

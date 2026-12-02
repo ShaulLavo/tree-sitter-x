@@ -10,10 +10,10 @@ import type { ConformanceAnswer, ConformanceRequest, DocumentRequest, OracleRequ
 const WORKER_URL = new URL('./worker.ts', import.meta.url)
 
 /** Generous next to the few seconds the slowest fixture takes; only a runaway grammar reaches it. */
-export const DEFAULT_DEADLINE_MS = 60_000
+const DEFAULT_DEADLINE_MS = 60_000
 
 /** Oracle workers alive at once in this process, across every caller; each holds its own engine and grammars. */
-export const ORACLE_CONCURRENCY = 4
+const ORACLE_CONCURRENCY = 4
 
 const waiting: (() => void)[] = []
 let running = 0

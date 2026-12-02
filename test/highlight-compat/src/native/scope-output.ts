@@ -27,9 +27,6 @@ export interface ScopeLease {
   readonly snapshot: ScopeSnapshot; readonly publication: Publication | null;
   retain(): ScopeLease; reserve(bytes: number): () => void; projectFraming(policy: FramingPolicy): FramedScopes; release(): void;
 }
-export function separatorSpans(source: string): readonly TextSpan[] {
-  return Object.freeze(Array.from(source.matchAll(/\r?\n/g), match => Object.freeze({ from: match.index, to: match.index + match[0].length })));
-}
 export function packIntervals(intervals: readonly ScopeInterval[], length: number): { dictionary: ScopeDictionary; segments: readonly number[] } {
   const names: string[] = [], paths: number[][] = [], segments: number[] = [];
   const nameIds = new Map<string, number>(), pathIds = new Map<string, number>();

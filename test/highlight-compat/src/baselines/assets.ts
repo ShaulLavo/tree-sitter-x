@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 
 export const VENDOR_ROOT = new URL('../../vendor/baselines/', import.meta.url)
-export const PILOT_LANGUAGES: readonly string[] = ['javascript', 'typescript', 'tsx', 'json', 'markdown']
+const PILOT_LANGUAGES: readonly string[] = ['javascript', 'typescript', 'tsx', 'json', 'markdown']
 export const CAPTURE_LANGUAGES: readonly string[] = PILOT_LANGUAGES.concat(['jsx'])
 
 const JSX_BASELINE = {

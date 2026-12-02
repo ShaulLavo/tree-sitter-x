@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import path from 'path';
 
-export function wasmU32(value: number): number[] {
+function wasmU32(value: number): number[] {
   const bytes: number[] = [];
   do {
     const byte = value % 128;

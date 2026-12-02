@@ -1,0 +1,79 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "workspaces": {
+    ".": {
+      "entry": [
+        "docs/src/assets/js/playground.js",
+        "crates/generate/src/dsl.js",
+        "lib/binding_rust/js_loader.js",
+        ".github/scripts/wasm_stdlib.js"
+      ],
+      "project": [
+        "scripts/**/*.{ts,mjs,js}",
+        "docs/src/assets/js/**/*.js",
+        "crates/generate/src/**/*.js",
+        "lib/binding_rust/**/*.js",
+        ".github/scripts/**/*.js"
+      ]
+    },
+    "lib/binding_web": {
+      "entry": [
+        "src/index.ts",
+        "script/*.{ts,js,mjs,cjs}",
+        "test/*.test.ts"
+      ],
+      "project": [
+        "src/**/*.ts",
+        "script/**/*.{ts,js,mjs,cjs}",
+        "test/**/*.ts",
+        "!test/vendor/**"
+      ]
+    },
+    "lib/scope-compat": {
+      "entry": [
+        "js/index.ts",
+        "js/theme.ts"
+      ],
+      "project": [
+        "js/**/*.ts"
+      ],
+      "ignoreBinaries": ["tsc"]
+    },
+    "test/highlight-compat": {
+      "entry": [
+        "src/cli/*.ts",
+        "scripts/*.ts",
+        "tests/*.test.ts",
+        "src/oracles/conformance.ts",
+        "src/oracles/metadata.ts",
+        "src/oracles/pins.ts",
+        "src/oracles/product/tokenizer.ts",
+        "src/oracles/textmate.ts",
+        "src/oracles/theme-admission/inputs.ts",
+        "src/oracles/theme-admission/reference.ts",
+        "src/schema.ts"
+      ],
+      "project": [
+        "src/**/*.ts",
+        "scripts/**/*.ts",
+        "tests/**/*.ts"
+      ],
+      "ignoreDependencies": ["@shikijs/core"],
+      "ignoreBinaries": ["mkfifo"]
+    },
+    "crates/cli/eslint": {
+      "project": [
+        "*.js"
+      ],
+      "ignoreDependencies": ["globals"]
+    },
+    "crates/cli/npm": {
+      "entry": [
+        "dsl.d.ts"
+      ],
+      "project": [
+        "*.{js,d.ts}"
+      ]
+    }
+  }
+}

@@ -1,13 +1,13 @@
 export type Profile = 'raw' | 'product';
 export interface AcquiredResource { readonly id: string; readonly format: 'json' | 'jsonc' | 'plist'; readonly bytes: Uint8Array }
-export interface IncludeEdge { readonly from: string; readonly to: string; readonly ordinal: number }
+interface IncludeEdge { readonly from: string; readonly to: string; readonly ordinal: number }
 export interface AcquiredInput { readonly root: string; readonly resources: readonly AcquiredResource[]; readonly edges: readonly IncludeEdge[] }
 export type Location = { readonly kind: 'resource'; readonly resource: string; readonly jsonPointer: string; readonly byteOffset: number | null }
   | { readonly kind: 'setting'; readonly resource: string; readonly rule: number; readonly alternative: number | null; readonly property: string }
   | { readonly kind: 'packet'; readonly byteOffset: number }
   | { readonly kind: 'request' };
-export type InvalidCode = 'json' | 'schema' | 'include-graph' | 'include-authority' | 'selector' | 'color' | 'font-style' | 'packet';
-export type UnsupportedCode = 'input-format' | 'profile' | 'selector' | 'trie-tail-atom' | 'color-format' | 'syntax-property' | 'font-style' | 'raw-palette';
+type InvalidCode = 'json' | 'schema' | 'include-graph' | 'include-authority' | 'selector' | 'color' | 'font-style' | 'packet';
+type UnsupportedCode = 'input-format' | 'profile' | 'selector' | 'trie-tail-atom' | 'color-format' | 'syntax-property' | 'font-style' | 'raw-palette';
 export type BudgetCode = 'input-bytes' | 'resources' | 'include-depth' | 'rules' | 'atoms' | 'context-edges' | 'packet-bytes'
   | 'resource-id-bytes' | 'atom-bytes' | 'context-atoms' | 'paths' | 'compile-steps' | 'trie-nodes' | 'context-rules' | 'owned-bytes' | 'resolve-steps' | 'output-bytes';
 export type Failure = { readonly kind: 'invalid'; readonly code: InvalidCode; readonly location: Location }
@@ -29,9 +29,6 @@ export const INPUT_DEFAULTS: InputLimits = Object.freeze({ resources:64, include
   contextAtomsPerSelector:64, paths:262144, resourceIdBytes:4096 });
 export const COMPILE_DEFAULTS: CompileLimits = Object.freeze({ steps:8388608, trieNodes:65536, contextRules:262144, ownedBytes:32*1024*1024 });
 export const RESOLVE_DEFAULTS: ResolveLimits = Object.freeze({ steps:1048576, outputBytes:16*1024*1024 });
-export const NATIVE_DETAIL = Object.freeze({ none:0, packet:100, utf8:101, selectorAtom:102, context:103, property:104, path:105,
-  inputBytes:106, rules:107, atoms:108, contextEdges:109, atomBytes:110, contextAtoms:111, compileSteps:112,
-  trieNodes:113, contextRules:114, ownedBytes:115, resolveSteps:116, outputBytes:117, paths:118, packetBytes:119, allocation:120, notCompiled:121 });
 export interface EffectiveStyle { readonly foreground: number; readonly background: number; readonly fontMask: number }
 export type Field<T> = { readonly kind: 'inherit' } | { readonly kind: 'set'; readonly value: T };
 export interface PartialStyle { readonly foreground: Field<number>; readonly background: Field<number>; readonly fontMask: Field<number> }
@@ -43,7 +40,7 @@ export interface NativeRule {
 }
 export const NONE = 0xffff_ffff;
 
-export class InputFailure extends Error {
+class InputFailure extends Error {
   readonly failure: Failure;
   constructor(failure: Failure) { super(`${failure.kind}/${failure.code}`); this.failure = failure; }
 }

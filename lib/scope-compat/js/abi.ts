@@ -3,8 +3,8 @@ import type { ScopeWindow } from './types.ts';
 
 export const NONE = 0xffffffff;
 export const NEED_SPANS = 5;
-export const MAX_MISSING_SPANS = 256;
-export const MAX_MISSING_UNITS = 32_768;
+const MAX_MISSING_SPANS = 256;
+const MAX_MISSING_UNITS = 32_768;
 export const SCOPE_SPAN_BYTES = 12;
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -56,7 +56,7 @@ export function checkSourceSpan(heap: Uint8Array, pointer: number, length: numbe
   }
 }
 
-export function readU32Words(heap: Uint8Array, pointer: number, count: number): Uint32Array {
+function readU32Words(heap: Uint8Array, pointer: number, count: number): Uint32Array {
   checkSpan(heap, pointer, count, 4, 4);
   return new Uint32Array(heap.buffer, heap.byteOffset + pointer, count);
 }

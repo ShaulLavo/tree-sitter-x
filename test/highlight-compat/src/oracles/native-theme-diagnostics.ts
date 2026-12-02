@@ -1,6 +1,6 @@
 import { nativeThemeDigest } from './native-theme-inputs.ts'
 
-export type NativeThemeDiagnosticLocation =
+type NativeThemeDiagnosticLocation =
   | { readonly kind: 'resource'; readonly resource: string; readonly jsonPointer: string; readonly byteOffset: number | null }
   | { readonly kind: 'setting'; readonly resource: string; readonly rule: number; readonly alternative: number | null; readonly property: string }
   | { readonly kind: 'request' }

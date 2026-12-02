@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { sha256 } from '../baselines/assets.ts';
 import type { VendorAsset } from '../baselines/assets.ts';
 
-export const WAVE1_VENDOR_ROOT = new URL('../../vendor/wave-1/', import.meta.url);
+const WAVE1_VENDOR_ROOT = new URL('../../vendor/wave-1/', import.meta.url);
 export const WAVE1_LANGUAGES = ['css', 'html', 'shellscript', 'rust', 'python', 'go', 'yaml', 'toml'] as const;
 export type Wave1Language = typeof WAVE1_LANGUAGES[number];
 
@@ -27,7 +27,7 @@ interface StructuralManifest {
   }[];
 }
 
-export function wave1Assets(root = WAVE1_VENDOR_ROOT): readonly VendorAsset[] {
+function wave1Assets(root = WAVE1_VENDOR_ROOT): readonly VendorAsset[] {
   return JSON.parse(readFileSync(new URL('assets.json', root), 'utf8')) as VendorAsset[];
 }
 

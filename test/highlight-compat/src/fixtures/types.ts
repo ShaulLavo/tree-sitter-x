@@ -3,7 +3,7 @@ export type FixtureSplit = 'development' | 'evaluation'
 export type FixtureFamily = 'vscode-colorize' | 'typescript-tmlanguage' | 'textmate-grammars-themes' | 'tree-sitter-highlight'
 export type ArtifactFormat = 'source' | 'vscode-colorize' | 'typescript-baseline' | 'tree-sitter-highlight' | 'vscode-tree-sitter-capture'
 
-export interface GrammarProvenance {
+interface GrammarProvenance {
   readonly id: string
   readonly generatedAgainstRevision: string | null
   readonly inspectedCheckoutRevision: string | null
