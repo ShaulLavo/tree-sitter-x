@@ -60,7 +60,7 @@ interface ResultCommon {
   readonly sourceLength: number
   readonly documentRevision: number
   readonly diagnostics: readonly string[]
-  /** Engine and asset identities only. Timing lives in `ResultTiming`. */
+  /** Engine and asset identities only. */
   readonly engine: Readonly<Record<string, string>>
 }
 
