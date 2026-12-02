@@ -52,6 +52,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Build scope-compat TypeScript output
+        run: |
+          npx tsc -p ../../lib/scope-compat/tsconfig.json --noEmit
+          npx tsc -p ../../lib/scope-compat/tsconfig.build.json
+
       - name: Check tracked imports
         run: node scripts/check-tracked-imports.ts
 

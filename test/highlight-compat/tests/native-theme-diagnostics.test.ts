@@ -74,8 +74,12 @@ describe('independently authored amended boundary expectations', () => {
     it(test.id,async () => { expect(await run(test)).toMatchObject(test.expected); });
   }
   it('also rejects nonfinite numeric limits and unknown options in memory', async () => {
+    const snap = snapshotInput({root:'t',resources:[{id:'t',format:'json',bytes:new TextEncoder().encode('{}')}],edges:[]});
+    if (snap.kind !== 'ok') throw new Error('Expected snapshot');
+    const norm = normalizeTheme(snap.value,'raw','pinned-test-target');
+    if (norm.kind !== 'ok') throw new Error('Expected normalized theme');
     for (const steps of [NaN,Infinity,-Infinity]) {
-      const result: unknown = await Reflect.apply(NativeTheme.compilePacket,NativeTheme,[new Uint8Array(48),{steps}]);
+      const result: unknown = await Reflect.apply(NativeTheme.compile,NativeTheme,[norm.value,{steps}]);
       expect(result).toMatchObject({kind:'invalid',code:'schema',location:{kind:'request'}});
     }
   });

@@ -12,6 +12,7 @@ import { semanticCheckpoint } from '../src/measurement/session-checkpoint.ts';
 import { foreign } from '../src/native/runtime.ts';
 import { PilotDocument } from '../src/native/owner.ts';
 import { ScopeSession } from '../src/native/incremental.ts';
+import { NativeTheme } from '../src/native/theme.ts';
 import { ThemePresentation } from '../src/native/theme-presentation.ts';
 import type { PresentationLease } from '../src/native/theme-presentation.ts';
 import * as packet from '../src/native/theme-packet.ts';
@@ -107,7 +108,7 @@ it.each(['select-b', 'encode-b', 'decode', 'attach', 'budget', 'stale'])('unwind
   const themes = normalizedThemes(BUILTIN_CASE), counters = installSessionCallCounters(ctx);
   await runSessionIteration(ctx, request, themes, counters, undefined, 0, performance.now(), SESSION_LIMITS);
   const before = ctx.component.liveAllocations(), bytes = ctx.allocations.snapshot().requestedBytes;
-  const select = ThemePresentation.prototype.select, number = ctx.component.number;
+  const select = ThemePresentation.prototype.select;
   let selections = 0;
   const spies: { mockRestore(): void }[] = [];
   try {
@@ -120,10 +121,8 @@ it.each(['select-b', 'encode-b', 'decode', 'attach', 'budget', 'stale'])('unwind
       if (++selections !== 3 || !result) return result;
       return failedEncoding(result);
     }));
-    if (phase === 'decode') spies.push(vi.spyOn(ctx.component, 'number').mockImplementation(function(name, args = []) {
-      const value = number.call(ctx.component, name, args);
-      if (name === 'scope_compat_theme_resolve') new DataView(ctx.runtime.heap().buffer).setUint32(value, 99, true);
-      return value;
+    if (phase === 'decode') spies.push(vi.spyOn(NativeTheme.prototype, 'resolve').mockImplementation(() => {
+      throw new Error('decode control');
     }));
     if (phase === 'attach') spies.push(vi.spyOn(ScopeSession, 'attach').mockImplementation(() => { throw new Error('attach control'); }));
     const bounds = phase === 'budget' ? { ...SESSION_LIMITS, checkpointBytes: 10 } : SESSION_LIMITS;
@@ -139,7 +138,9 @@ it.each(['parse', 'scope', 'theme'])('fails the actual warm control when only th
   const spy = vi.spyOn(hooks, 'replaceMethod').mockImplementation((target, key, make) => original(target, key, fn => {
     const wrapped = make(fn);
     return function(this: unknown, ...args: unknown[]) {
-      const skip = disabled === 'parse' && key === 'parse' || disabled === 'scope' && args[0] === 'scope_compat_run' || disabled === 'theme' && (args[0] === 'scope_compat_theme_new' || args[0] === 'scope_compat_theme_resolve');
+      const skip = disabled === 'parse' && key === 'parse'
+        || disabled === 'scope' && args[0] === 'scope_compat_run'
+        || disabled === 'theme' && (key === 'compile' || key === 'resolve');
       return Reflect.apply(skip ? fn : wrapped, this, args);
     };
   }));

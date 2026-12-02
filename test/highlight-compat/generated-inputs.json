@@ -65,6 +65,66 @@
         "../../crates/xtask/src/build_wasm.rs",
         "../../crates/loader/wasi-sdk-version"
       ]
+    },
+    {
+      "path": "../../lib/scope-compat/dist/index.js",
+      "command": "test/highlight-compat/node_modules/.bin/tsc -p lib/scope-compat/tsconfig.build.json",
+      "sources": [
+        "../../lib/scope-compat/js",
+        "../../lib/scope-compat/tsconfig.json",
+        "../../lib/scope-compat/tsconfig.build.json",
+        "../../lib/scope-compat/package.json"
+      ]
+    },
+    {
+      "path": "../../lib/scope-compat/dist/index.d.ts",
+      "command": "test/highlight-compat/node_modules/.bin/tsc -p lib/scope-compat/tsconfig.build.json",
+      "sources": [
+        "../../lib/scope-compat/js",
+        "../../lib/scope-compat/tsconfig.json",
+        "../../lib/scope-compat/tsconfig.build.json",
+        "../../lib/scope-compat/package.json"
+      ]
+    },
+    {
+      "path": "../../lib/scope-compat/dist/abi.js",
+      "command": "test/highlight-compat/node_modules/.bin/tsc -p lib/scope-compat/tsconfig.build.json",
+      "sources": [
+        "../../lib/scope-compat/js",
+        "../../lib/scope-compat/tsconfig.json",
+        "../../lib/scope-compat/tsconfig.build.json",
+        "../../lib/scope-compat/package.json"
+      ]
+    },
+    {
+      "path": "../../lib/scope-compat/dist/abi.d.ts",
+      "command": "test/highlight-compat/node_modules/.bin/tsc -p lib/scope-compat/tsconfig.build.json",
+      "sources": [
+        "../../lib/scope-compat/js",
+        "../../lib/scope-compat/tsconfig.json",
+        "../../lib/scope-compat/tsconfig.build.json",
+        "../../lib/scope-compat/package.json"
+      ]
+    },
+    {
+      "path": "../../lib/scope-compat/dist/theme.js",
+      "command": "test/highlight-compat/node_modules/.bin/tsc -p lib/scope-compat/tsconfig.build.json",
+      "sources": [
+        "../../lib/scope-compat/js",
+        "../../lib/scope-compat/tsconfig.json",
+        "../../lib/scope-compat/tsconfig.build.json",
+        "../../lib/scope-compat/package.json"
+      ]
+    },
+    {
+      "path": "../../lib/scope-compat/dist/theme.d.ts",
+      "command": "test/highlight-compat/node_modules/.bin/tsc -p lib/scope-compat/tsconfig.build.json",
+      "sources": [
+        "../../lib/scope-compat/js",
+        "../../lib/scope-compat/tsconfig.json",
+        "../../lib/scope-compat/tsconfig.build.json",
+        "../../lib/scope-compat/package.json"
+      ]
     }
   ]
 }

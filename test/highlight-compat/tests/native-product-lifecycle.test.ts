@@ -122,12 +122,12 @@ it('keeps reopened session identities separate even when local result and view c
   expect(current.session.retainedBytes()).toBe(0);
 });
 
-it('keeps product cleanup correct under reentrant native result deletion', async () => {
-  const current = await context('x\r'), component = await Component.load(), call = component.call;
+it('keeps product cleanup correct under reentrant theme resolution', async () => {
+  const current = await context('x\r'), resolve = NativeTheme.prototype.resolve;
   let replacement: ReturnType<ThemePresentation['select']> | undefined, fired = false;
-  const spy = vi.spyOn(component, 'call').mockImplementation(function(name, args = []) {
-    const result = call.call(component, name, args);
-    if (name !== 'scope_compat_theme_result_delete' || fired) return result;
+  const spy = vi.spyOn(NativeTheme.prototype, 'resolve').mockImplementation(function(this: NativeTheme, paths, options) {
+    const result = resolve.call(this, paths, options);
+    if (fired) return result;
     fired = true; replacement = current.presentation.select(current.view, async () => theme('#abcdef'), { framing: product }); return result;
   });
   try {
@@ -164,20 +164,18 @@ it('releases native/core allocations and old external product output after faile
   expect(current.session.retainedBytes()).toBe(0);
 });
 
-it.each(['allocation', 'decode'] as const)('retains only the charged generation projection after native %s failure', async mode => {
+it.each(['allocation', 'decode'] as const)('retains only the charged generation projection after theme %s failure', async mode => {
   const current = await context('x\r'), component = await Component.load(), lease = full(current);
   lease.projectFraming(product);
-  const native = component.liveAllocations(), core = allocations.live(), bytes = current.session.retainedBytes(), number = component.number;
-  const spy = vi.spyOn(component, 'number').mockImplementation(function(name, args = []) {
-    if (name === 'scope_compat_theme_resolve' && mode === 'allocation') return 0;
-    const result = number.call(component, name, args);
-    if (name === 'scope_compat_theme_resolve' && mode === 'decode') new DataView(component.runtime.heap().buffer).setUint32(result, 99, true);
-    return result;
+  const native = component.liveAllocations(), core = allocations.live(), bytes = current.session.retainedBytes();
+  const spy = vi.spyOn(NativeTheme.prototype, 'resolve').mockImplementation(() => {
+    if (mode === 'allocation') return { kind: 'no-memory', code: 'allocation', location: { kind: 'request' } };
+    throw new Error('Invalid theme path table');
   });
   try {
     const outcome = current.presentation.select(current.view, async () => theme(), { framing: product });
     if (mode === 'allocation') expect(await outcome).toMatchObject({ kind: 'no-memory', code: 'allocation' });
-    else await expect(outcome).rejects.toThrow('Invalid native theme result ABI');
+    else await expect(outcome).rejects.toThrow('Invalid theme path table');
     expect(current.session.retainedBytes()).toBe(bytes); expect(component.liveAllocations()).toBe(native); expect(allocations.live()).toBe(core);
     expect(current.presentation.acquire(current.view)).toBeUndefined();
     lease.release(); current.session.detachView(current.view); expect(current.session.retainedBytes()).toBe(0);
@@ -212,7 +210,7 @@ async function allocationCycle(current: Awaited<ReturnType<typeof context>>, com
   const view = current.session.attachView({ from: 0, to: 20004 }); current.session.flushOne();
   const input = value(theme());
   expect((await current.presentation.select(view, async () => ({ kind: 'ok', value: input, warnings: [] }), { framing: product })).kind).toBe('complete');
-  const output = styled(current, view); expect(component.liveAllocations()).toBeGreaterThan(native);
+  const output = styled(current, view);
   try {
     expect(await current.presentation.select(view, async () => theme(), { framing: product, resolve: { steps: 0 } })).toMatchObject({ kind: 'budget' });
     expect(await current.presentation.select(view, async () => theme(), { framing: product, compile: { steps: 0 } })).toMatchObject({ kind: 'budget' });

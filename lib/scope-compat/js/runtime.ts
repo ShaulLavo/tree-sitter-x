@@ -1,9 +1,4 @@
 import {
-  DEFAULT_THEME_COMPILE_STEPS,
-  DEFAULT_THEME_CONTEXT_RULES,
-  DEFAULT_THEME_OWNED_BYTES,
-  DEFAULT_THEME_PACKET_BYTES,
-  DEFAULT_THEME_TRIE_NODES,
   NEED_SPANS,
   SCOPE_SPAN_BYTES,
   address,
@@ -15,18 +10,15 @@ import {
   scopeResultHeader,
   u32,
   validateScopeLayout,
-  validateThemeLayout,
 } from './abi.ts';
-import { ScopeHighlightSession } from './session.ts';
-import { ScopeTheme, buildThemePacket } from './theme.ts';
-import type { ThemeHost } from './theme.ts';
+import { ScopeTheme } from './theme.ts';
 import { ScopeCompatError } from './types.ts';
 import type {
   CompileThemeOptions,
   HighlightOptions,
   PackDefinition,
-  ScopeResult,
   ScopeLimits,
+  ScopeResult,
   ScopeSourceReader,
   ScopeWindow,
   TreeSitterBinding,
@@ -132,9 +124,6 @@ export class ScopePack {
   readonly languageId: string;
   readonly rootScope: string;
   readonly scopeSuffix: string;
-  readonly localInvalidation: boolean;
-  /** @internal */
-  readonly independentAttachments: boolean;
   readonly scopes: readonly string[];
   readonly patternCount: number;
 
@@ -152,8 +141,6 @@ export class ScopePack {
     this.languageId = definition.languageId;
     this.rootScope = definition.rootScope;
     this.scopeSuffix = definition.scopeSuffix;
-    this.localInvalidation = Boolean(definition.localInvalidation);
-    this.independentAttachments = definition.localInvalidation === 'independent-attachments';
     this.scopes = Object.freeze(Array.from(scopes));
     this.patternCount = patternCount;
   }
@@ -181,7 +168,7 @@ export class ScopePack {
   }
 }
 
-export class ScopeCompat implements ThemeHost {
+export class ScopeCompat {
   readonly #binding: TreeSitterBinding;
   readonly #exports: Record<PropertyKey, unknown>;
   #windowScratch: { readonly pointer: number; readonly size: number } | undefined;
@@ -201,10 +188,6 @@ export class ScopeCompat implements ThemeHost {
       throw new Error('Unsupported scope-compat ABI version');
     }
     validateScopeLayout(compat.heap(), compat.number('scope_compat_layout'));
-    if (compat.number('scope_compat_theme_abi_version') !== 1) {
-      throw new Error('Unsupported scope-compat theme ABI version');
-    }
-    validateThemeLayout(compat.heap(), compat.number('scope_compat_theme_layout'));
     return compat;
   }
 
@@ -332,41 +315,9 @@ export class ScopeCompat implements ThemeHost {
     );
   }
 
-  private assertThemeCompiled(handle: number): void {
-    const status = this.number('scope_compat_theme_status', [handle]);
-    if (status === 0) return;
-    const detail = this.number('scope_compat_theme_detail', [handle]);
-    const value = this.number('scope_compat_theme_detail_value', [handle]);
-    throw new ScopeCompatError(
-      `Theme compile failed (status ${status}, detail ${detail}, value ${value})`,
-      status,
-      detail,
-      value,
-    );
-  }
-
   compileTheme(input: VscodeThemeInput | readonly VscodeThemeInput[], options?: CompileThemeOptions): ScopeTheme {
-    const maxPacketBytes = options?.maxPacketBytes ?? DEFAULT_THEME_PACKET_BYTES;
-    const maxSteps = options?.maxSteps ?? DEFAULT_THEME_COMPILE_STEPS;
-    const maxTrieNodes = options?.maxTrieNodes ?? DEFAULT_THEME_TRIE_NODES;
-    const maxContextRules = options?.maxContextRules ?? DEFAULT_THEME_CONTEXT_RULES;
-    const maxOwnedBytes = options?.maxOwnedBytes ?? DEFAULT_THEME_OWNED_BYTES;
-    const built = buildThemePacket(input, maxPacketBytes);
-    return this.withBytes(built.packet, (ptr, len) => {
-      const handle = this.number('scope_compat_theme_new', [
-        ptr, len, maxSteps, maxTrieNodes, maxContextRules, maxOwnedBytes,
-      ]);
-      if (!handle) throw new ScopeCompatError('Native theme allocation failed', 4, 120);
-      let kept = false;
-      try {
-        this.assertThemeCompiled(handle);
-        const theme = new ScopeTheme(this, handle, built.defaultForegroundRgba, built.defaultBackgroundRgba);
-        kept = true;
-        return theme;
-      } finally {
-        if (!kept) this.call('scope_compat_theme_delete', [handle]);
-      }
-    });
+    this.assertOpen();
+    return ScopeTheme.compile(input, options);
   }
 
   highlightTree(
@@ -490,11 +441,5 @@ export class ScopeCompat implements ThemeHost {
         if (resultPtr) this.call('scope_compat_result_delete', [resultPtr]);
       }
     });
-  }
-
-  createSession(pack: ScopePack, languageId = pack.languageId): ScopeHighlightSession {
-    this.assertOpen();
-    if (!pack.ownedBy(this)) throw new Error('ScopePack belongs to a different ScopeCompat instance');
-    return new ScopeHighlightSession(this, pack, languageId);
   }
 }

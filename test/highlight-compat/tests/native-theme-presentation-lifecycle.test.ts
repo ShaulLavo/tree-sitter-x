@@ -37,12 +37,12 @@ it.each(['cancel', 'abort', 'detach', 'close', 'dispose', 'interest', 'theme', '
   } finally { gate.resolve(theme()); current.dispose(); }
 });
 
-it('rejects copied old native output and leaves a reentrant newer request publishable', async () => {
-  const current = await context(), component = await Component.load(), call = component.call;
+it('rejects copied old resolved output and leaves a reentrant newer request publishable', async () => {
+  const current = await context(), resolve = NativeTheme.prototype.resolve;
   let replacement: ReturnType<ThemePresentation['select']> | undefined, fired = false;
-  const spy = vi.spyOn(component, 'call').mockImplementation(function(name, args = []) {
-    const result = call.call(component, name, args);
-    if (name !== 'scope_compat_theme_result_delete' || fired) return result;
+  const spy = vi.spyOn(NativeTheme.prototype, 'resolve').mockImplementation(function(this: NativeTheme, paths, options) {
+    const result = resolve.call(this, paths, options);
+    if (fired) return result;
     fired = true; replacement = current.presentation.select(current.view, acquisition('inheritance-changed')); return result;
   });
   try {
@@ -65,29 +65,37 @@ it('rejects an already aborted selection before acquisition without touching sha
 it('releases a compiled old theme after replacement while preserving a later completed pair', async () => {
   const current = await context(), component = await Component.load(), baseline = component.liveAllocations();
   const original = NativeTheme.compile, entered = deferred<void>(), gate = deferred<void>(); let calls = 0;
+  let firstTheme: NativeTheme | undefined;
   const compile = vi.spyOn(NativeTheme, 'compile').mockImplementation(async (input, options) => {
     const result = await original.call(NativeTheme, input, options);
-    if (++calls === 1) { entered.resolve(); await gate.promise; }
+    if (++calls === 1) {
+      if (result.kind === 'ok') firstTheme = result.value;
+      entered.resolve(); await gate.promise;
+    }
     return result;
   });
   try {
     const pending = current.presentation.select(current.view, async () => theme()); await entered.promise;
-    expect(component.liveAllocations()).toBeGreaterThan(baseline);
     expect((await current.presentation.select(current.view, async () => theme('inheritance-changed'))).kind).toBe('complete');
-    const held = acquired(current), alive = component.liveAllocations();
+    const held = acquired(current);
     gate.resolve(); expect((await pending).kind).toBe('discarded');
-    expect(component.liveAllocations()).toBeLessThan(alive); reference(held, current.owner.source, 'inheritance-changed');
-    current.session.detachView(current.view); expect(component.liveAllocations()).toBeGreaterThan(baseline);
+    expect(() => firstTheme?.retain()).toThrow('Deleted native theme');
+    reference(held, current.owner.source, 'inheritance-changed');
+    current.session.detachView(current.view);
     reference(held, current.owner.source, 'inheritance-changed'); held.release(); expect(component.liveAllocations()).toBe(baseline);
   } finally { gate.resolve(); compile.mockRestore(); current.dispose(); }
 });
 
 it('old compiled completion cannot install into a reopened epoch with reused local request/view/result integers', async () => {
-  const old = await context(), component = await Component.load(), original = NativeTheme.compile;
+  const old = await context(), original = NativeTheme.compile;
   const entered = deferred<void>(), gate = deferred<void>(); let calls = 0;
+  let oldTheme: NativeTheme | undefined;
   const compile = vi.spyOn(NativeTheme, 'compile').mockImplementation(async (input, options) => {
     const result = await original.call(NativeTheme, input, options);
-    if (++calls === 1) { entered.resolve(); await gate.promise; }
+    if (++calls === 1) {
+      if (result.kind === 'ok') oldTheme = result.value;
+      entered.resolve(); await gate.promise;
+    }
     return result;
   });
   try {
@@ -100,8 +108,8 @@ it('old compiled completion cannot install into a reopened epoch with reused loc
       const result = complete(await next.presentation.select(next.view, acquisition('inheritance-changed')));
       expect(result.key.work.request).toBe(key.work.request); expect(result.key.generation).toBe(key.generation);
       expect(result.key.view.view).toBe(old.view); expect(result.key.owner.epoch).not.toBe(key.owner.epoch);
-      const before = component.liveAllocations(); gate.resolve(); expect((await pending).kind).toBe('discarded');
-      expect(component.liveAllocations()).toBeLessThan(before);
+      gate.resolve(); expect((await pending).kind).toBe('discarded');
+      expect(() => oldTheme?.retain()).toThrow('Deleted native theme');
       const held = acquired(next); reference(held, next.owner.source, 'inheritance-changed'); held.release();
     } finally { next.dispose(); }
   } finally { gate.resolve(); compile.mockRestore(); old.dispose(); }

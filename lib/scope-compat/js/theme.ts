@@ -1,21 +1,21 @@
-import {
-  DEFAULT_THEME_OUTPUT_BYTES,
-  DEFAULT_THEME_PACKET_BYTES,
-  DEFAULT_THEME_RESOLVE_STEPS,
-  NONE,
-  decodeThemeResult,
-  encodePathPacket,
-  encodeThemePacket,
-} from './abi.ts';
-import type { NativeThemeRule } from './abi.ts';
+import { NONE } from './abi.ts';
 import { ScopeCompatError } from './types.ts';
 import type {
+  CompileThemeOptions,
   ResolveThemeOptions,
   ScopeResult,
   StyledResult,
   VscodeThemeInput,
   VscodeTokenColor,
 } from './types.ts';
+
+const DEFAULT_COMPILE_STEPS = 4_000_000;
+const DEFAULT_TRIE_NODES = 131_072;
+const DEFAULT_CONTEXT_RULES = 262_144;
+const DEFAULT_OWNED_BYTES = 32 * 1024 * 1024;
+const DEFAULT_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_PATH_CACHE_NODES = 16_384;
+const VALID_ATOM = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
 
 const FALLBACK_COLORS = Object.freeze({
   dark: Object.freeze({ foreground: '#bbbbbb', background: '#1e1e1e' }),
@@ -32,10 +32,98 @@ const FONT_BITS: ReadonlyMap<string, number> = new Map([
   ['none', 0],
 ]);
 
-export interface CompiledThemePacket {
-  readonly packet: Uint8Array;
-  readonly defaultForegroundRgba: number;
-  readonly defaultBackgroundRgba: number;
+export interface ThemeContextEdge {
+  readonly atom: string;
+  readonly immediate: boolean;
+}
+
+export interface ThemeRuleInput {
+  readonly tail: string | null;
+  readonly contexts: readonly ThemeContextEdge[];
+  readonly rule: number;
+  readonly alternative: number;
+  readonly present: number;
+  readonly foreground: number;
+  readonly background: number;
+  readonly fontMask: number;
+}
+
+export interface ThemeMatchRecord {
+  readonly present: number;
+  readonly foreground: number;
+  readonly background: number;
+  readonly fontMask: number;
+  readonly rule: number;
+  readonly alternative: number;
+}
+
+export interface ThemeEffectiveStyle {
+  readonly foreground: number;
+  readonly background: number;
+  readonly fontMask: number;
+}
+
+interface Candidate extends ThemeMatchRecord {
+  readonly depth: number;
+  readonly contexts: readonly ThemeContextEdge[];
+  readonly contextSize: number;
+}
+
+interface TrieNode {
+  children: Map<string, TrieNode> | null;
+  main: Candidate;
+  contexts: readonly Candidate[];
+  ownedContexts: boolean;
+}
+
+interface CompiledRule extends ThemeRuleInput {
+  readonly contextSize: number;
+}
+
+interface PathCacheNode {
+  readonly foreground: number;
+  readonly background: number;
+  readonly fontMask: number;
+  children: Map<string, PathCacheNode> | null;
+}
+
+export interface CompiledThemeTrie {
+  readonly root: TrieNode;
+  readonly defaults: ThemeEffectiveStyle;
+}
+
+interface StepBudget {
+  steps: number;
+  readonly limit: number;
+  readonly detail: number;
+}
+
+const EMPTY_CONTEXTS: readonly ThemeContextEdge[] = Object.freeze([]);
+const EMPTY_CANDIDATES: readonly Candidate[] = Object.freeze([]);
+
+const EMPTY_MAIN: Candidate = Object.freeze({
+  present: 0,
+  foreground: 0,
+  background: 0,
+  fontMask: 0,
+  rule: NONE,
+  alternative: NONE,
+  depth: 0,
+  contexts: EMPTY_CONTEXTS,
+  contextSize: 0,
+});
+
+function chargeSteps(budget: StepBudget | undefined, count: number): void {
+  if (!budget) return;
+  if (count > budget.limit - budget.steps) {
+    throw new ScopeCompatError(
+      `Theme step budget exceeded (${budget.limit})`,
+      2,
+      budget.detail,
+      budget.limit,
+    );
+  }
+  budget.steps += count;
 }
 
 export function parseColorRgba(value: string): number {
@@ -64,17 +152,17 @@ function parseFontStyle(value: string): number {
 }
 
 function parseSelector(selector: string): {
-  readonly tail: string;
-  readonly contexts: readonly { readonly atom: string; readonly immediate: boolean }[];
+  readonly tail: string | null;
+  readonly contexts: readonly ThemeContextEdge[];
 } | undefined {
-  if (!selector) return { tail: '', contexts: [] };
+  if (!selector) return { tail: null, contexts: EMPTY_CONTEXTS };
   if (/[\t\r\n]|[*|&():/]/.test(selector)) return undefined;
   const parts = selector.split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return { tail: '', contexts: [] };
+  if (parts.length === 0) return { tail: null, contexts: EMPTY_CONTEXTS };
   if (parts.includes('-')) return undefined;
   const tail = parts.pop()!;
   if (!tail || tail === '>' || parts[0] === '>') return undefined;
-  const contexts: { atom: string; immediate: boolean }[] = [];
+  const contexts: ThemeContextEdge[] = [];
   let immediate = false;
   parts.reverse();
   for (const part of parts) {
@@ -86,8 +174,7 @@ function parseSelector(selector: string): {
     contexts.push({ atom: part, immediate });
     immediate = false;
   }
-  const validAtom = (value: string): boolean => /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(value);
-  if (!validAtom(tail) || contexts.some(edge => !validAtom(edge.atom))) return undefined;
+  if (!VALID_ATOM.test(tail) || contexts.some(edge => !VALID_ATOM.test(edge.atom))) return undefined;
   if (tail.split('.').some(part => part === 'hasOwnProperty' || part === '__proto__')) return undefined;
   return { tail, contexts };
 }
@@ -105,31 +192,384 @@ function extractSelectors(scope: VscodeTokenColor['scope']): readonly string[] {
   return result;
 }
 
-function internAtom(atoms: Map<string, number>, value: string): number {
-  const existing = atoms.get(value);
-  if (existing !== undefined) return existing;
-  const id = atoms.size;
-  atoms.set(value, id);
-  return id;
-}
-
 function isConcreteColor(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
   return trimmed.length > 0 && trimmed.toLowerCase() !== 'inherit';
 }
 
-interface ThemeDefaults {
-  foreground: number;
-  background: number;
+function contextSizeOf(contexts: readonly ThemeContextEdge[]): number {
+  let size = contexts.length;
+  for (let i = 0; i < contexts.length; i++) {
+    if (contexts[i].immediate) size++;
+  }
+  return size;
+}
+
+function nextContextToken(
+  contexts: readonly ThemeContextEdge[],
+  cursor: { index: number; marker: boolean },
+): string {
+  const edge = contexts[cursor.index];
+  if (!cursor.marker && edge.immediate) {
+    cursor.marker = true;
+    return '>';
+  }
+  cursor.marker = false;
+  cursor.index++;
+  return edge.atom;
+}
+
+function compareContexts(
+  a: readonly ThemeContextEdge[],
+  aSize: number,
+  b: readonly ThemeContextEdge[],
+  bSize: number,
+): number {
+  if (aSize !== bSize) return aSize - bSize;
+  const ac = { index: 0, marker: false };
+  const bc = { index: 0, marker: false };
+  for (let i = 0; i < aSize; i++) {
+    const av = nextContextToken(a, ac);
+    const bv = nextContextToken(b, bc);
+    if (av !== bv) return av < bv ? -1 : 1;
+  }
+  return 0;
+}
+
+function compareRules(a: CompiledRule, b: CompiledRule): number {
+  if (a.tail !== b.tail) {
+    if (a.tail === null) return -1;
+    if (b.tail === null) return 1;
+    return a.tail < b.tail ? -1 : 1;
+  }
+  const ctx = compareContexts(a.contexts, a.contextSize, b.contexts, b.contextSize);
+  if (ctx !== 0) return ctx;
+  if (a.rule !== b.rule) return a.rule - b.rule;
+  return a.alternative - b.alternative;
+}
+
+function overwriteCandidate(base: Candidate, rule: CompiledRule, depth: number): Candidate {
+  return {
+    foreground: rule.present & 1 ? rule.foreground : base.foreground,
+    background: rule.present & 2 ? rule.background : base.background,
+    fontMask: rule.present & 4 ? rule.fontMask : base.fontMask,
+    present: base.present | rule.present,
+    rule: rule.rule,
+    alternative: rule.alternative,
+    depth,
+    contexts: base.contexts,
+    contextSize: base.contextSize,
+  };
+}
+
+function specificity(a: Candidate, b: Candidate): number {
+  if (a.depth !== b.depth) return a.depth - b.depth;
+  const count = Math.min(a.contexts.length, b.contexts.length);
+  for (let i = 0; i < count; i++) {
+    const diff = a.contexts[i].atom.length - b.contexts[i].atom.length;
+    if (diff !== 0) return diff;
+  }
+  return a.contextSize - b.contextSize;
+}
+
+function scopeMatches(scopeName: string, atom: string): boolean {
+  if (!scopeName.startsWith(atom)) return false;
+  return scopeName.length === atom.length || scopeName.charCodeAt(atom.length) === 46;
+}
+
+function consumeParent(
+  atom: string,
+  immediate: boolean,
+  parentNames: readonly string[],
+  cursor: { index: number },
+  budget: StepBudget | undefined,
+): boolean {
+  while (cursor.index >= 0) {
+    chargeSteps(budget, 1);
+    const matched = scopeMatches(parentNames[cursor.index], atom);
+    cursor.index--;
+    if (matched || immediate) return matched;
+  }
+  return false;
+}
+
+function parentsMatch(
+  contexts: readonly ThemeContextEdge[],
+  parentNames: readonly string[],
+  parentLength: number,
+  budget: StepBudget | undefined,
+): boolean {
+  const cursor = { index: parentLength - 1 };
+  for (let i = 0; i < contexts.length; i++) {
+    const edge = contexts[i];
+    if (!consumeParent(edge.atom, edge.immediate, parentNames, cursor, budget)) return false;
+  }
+  return true;
+}
+
+interface CompileCounters {
+  nodeCount: number;
+  contextCount: number;
+  ownedBytes: number;
+  readonly maxTrieNodes: number;
+  readonly maxContextRules: number;
+  readonly maxOwnedBytes: number;
+  readonly budget: StepBudget | undefined;
+}
+
+function chargeOwnedBytes(counters: CompileCounters, bytes: number): void {
+  if (bytes > counters.maxOwnedBytes - counters.ownedBytes) {
+    throw new ScopeCompatError(
+      `Theme owned memory limit exceeded (${counters.maxOwnedBytes})`,
+      2,
+      115,
+      counters.maxOwnedBytes,
+    );
+  }
+  counters.ownedBytes += bytes;
+}
+
+function childTrieNode(parent: TrieNode, part: string, counters: CompileCounters): TrieNode {
+  const existing = parent.children?.get(part);
+  if (existing) return existing;
+  if (counters.nodeCount >= counters.maxTrieNodes) {
+    throw new ScopeCompatError(
+      `Theme trie node limit exceeded (${counters.maxTrieNodes})`,
+      2,
+      113,
+      counters.maxTrieNodes,
+    );
+  }
+  const clonedContexts = parent.contexts.length;
+  if (clonedContexts > counters.maxContextRules - counters.contextCount) {
+    throw new ScopeCompatError(
+      `Theme context rule limit exceeded (${counters.maxContextRules})`,
+      2,
+      114,
+      counters.maxContextRules,
+    );
+  }
+  chargeSteps(counters.budget, 1 + clonedContexts);
+  chargeOwnedBytes(counters, 64 + clonedContexts * 48);
+  counters.nodeCount++;
+  counters.contextCount += clonedContexts;
+  const child: TrieNode = {
+    children: null,
+    main: parent.main,
+    contexts: parent.contexts,
+    ownedContexts: false,
+  };
+  if (!parent.children) parent.children = new Map();
+  parent.children.set(part, child);
+  return child;
+}
+
+function insertContextCandidate(
+  node: TrieNode,
+  rule: CompiledRule,
+  depth: number,
+  counters: CompileCounters,
+): void {
+  const list = node.ownedContexts ? (node.contexts as Candidate[]) : node.contexts.slice();
+  if (!node.ownedContexts) {
+    node.contexts = list;
+    node.ownedContexts = true;
+  }
+  for (let i = 0; i < list.length; i++) {
+    chargeSteps(counters.budget, 1);
+    if (compareContexts(list[i].contexts, list[i].contextSize, rule.contexts, rule.contextSize) === 0) {
+      list[i] = overwriteCandidate(list[i], rule, depth);
+      return;
+    }
+  }
+  if (counters.contextCount >= counters.maxContextRules) {
+    throw new ScopeCompatError(
+      `Theme context rule limit exceeded (${counters.maxContextRules})`,
+      2,
+      114,
+      counters.maxContextRules,
+    );
+  }
+  chargeSteps(counters.budget, 1);
+  chargeOwnedBytes(counters, 48);
+  counters.contextCount++;
+  const base: Candidate = { ...node.main, contexts: rule.contexts, contextSize: rule.contextSize };
+  list.push(overwriteCandidate(base, rule, depth));
+}
+
+function insertTailRule(root: TrieNode, rule: CompiledRule, counters: CompileCounters): void {
+  const tail = rule.tail!;
+  let node = root;
+  let start = 0;
+  let depth = 0;
+  while (start <= tail.length) {
+    chargeSteps(counters.budget, 1);
+    const dot = tail.indexOf('.', start);
+    const end = dot < 0 ? tail.length : dot;
+    node = childTrieNode(node, tail.slice(start, end), counters);
+    depth++;
+    start = end + 1;
+  }
+  if (rule.contexts.length === 0) {
+    node.main = overwriteCandidate(node.main, rule, depth);
+    return;
+  }
+  insertContextCandidate(node, rule, depth, counters);
+}
+
+export function compileThemeRules(
+  inputRules: readonly ThemeRuleInput[],
+  options?: CompileThemeOptions,
+): CompiledThemeTrie {
+  const maxSteps = options?.maxSteps ?? DEFAULT_COMPILE_STEPS;
+  const maxTrieNodes = options?.maxTrieNodes ?? DEFAULT_TRIE_NODES;
+  const maxContextRules = options?.maxContextRules ?? DEFAULT_CONTEXT_RULES;
+  const maxOwnedBytes = options?.maxOwnedBytes ?? DEFAULT_OWNED_BYTES;
+  const budget: StepBudget | undefined = options?.maxSteps !== undefined
+    ? { steps: 0, limit: maxSteps, detail: 112 }
+    : undefined;
+  chargeSteps(budget, 1);
+  if (maxTrieNodes < 1) {
+    throw new ScopeCompatError(`Theme trie node limit exceeded (${maxTrieNodes})`, 2, 113, maxTrieNodes);
+  }
+  const counters: CompileCounters = {
+    nodeCount: 1,
+    contextCount: 0,
+    ownedBytes: 0,
+    maxTrieNodes,
+    maxContextRules,
+    maxOwnedBytes,
+    budget,
+  };
+  chargeOwnedBytes(counters, 64 + inputRules.length * 36);
+  const rules: CompiledRule[] = Array.from(inputRules, rule => ({
+    ...rule,
+    contextSize: contextSizeOf(rule.contexts),
+  }));
+  chargeSteps(budget, rules.length * 4);
+  rules.sort(compareRules);
+  const root: TrieNode = { children: null, main: EMPTY_MAIN, contexts: EMPTY_CANDIDATES, ownedContexts: false };
+  let defFg = 0x000000ff;
+  let defBg = 0xffffffff;
+  let defFont = 0;
+  for (let i = 0; i < rules.length; i++) {
+    chargeSteps(budget, 1);
+    const rule = rules[i];
+    if (rule.tail === null) {
+      if (rule.present & 1) defFg = rule.foreground;
+      if (rule.present & 2) defBg = rule.background;
+      if (rule.present & 4) defFont = rule.fontMask;
+      continue;
+    }
+    insertTailRule(root, rule, counters);
+  }
+  return { root, defaults: { foreground: defFg, background: defBg, fontMask: defFont } };
+}
+
+function findMatchingNode(root: TrieNode, scopeName: string, budget: StepBudget | undefined): TrieNode {
+  let node = root;
+  let start = 0;
+  while (start <= scopeName.length && node.children) {
+    chargeSteps(budget, 1);
+    const dot = scopeName.indexOf('.', start);
+    const end = dot < 0 ? scopeName.length : dot;
+    const child = node.children.get(scopeName.slice(start, end));
+    if (!child) break;
+    node = child;
+    start = end + 1;
+  }
+  return node;
+}
+
+export function matchThemeStep(
+  trie: CompiledThemeTrie,
+  scopeName: string,
+  parentNames: readonly string[],
+  parentLength: number,
+  maxSteps?: number,
+): ThemeMatchRecord {
+  const budget: StepBudget | undefined = maxSteps !== undefined
+    ? { steps: 0, limit: maxSteps, detail: 116 }
+    : undefined;
+  return matchThemeStepWithBudget(trie, scopeName, parentNames, parentLength, budget);
+}
+
+function matchThemeStepWithBudget(
+  trie: CompiledThemeTrie,
+  scopeName: string,
+  parentNames: readonly string[],
+  parentLength: number,
+  budget: StepBudget | undefined,
+): ThemeMatchRecord {
+  chargeSteps(budget, 1);
+  const node = findMatchingNode(trie.root, scopeName, budget);
+  let best: Candidate | null = null;
+  const contexts = node.contexts;
+  for (let i = 0; i < contexts.length; i++) {
+    chargeSteps(budget, 1);
+    const candidate = contexts[i];
+    if (best && specificity(candidate, best) <= 0) continue;
+    if (parentsMatch(candidate.contexts, parentNames, parentLength, budget)) best = candidate;
+  }
+  if (!best || specificity(node.main, best) > 0) best = node.main;
+  return best;
+}
+
+export function resolveThemePathTree(
+  trie: CompiledThemeTrie,
+  parents: readonly number[],
+  scopeNames: readonly string[],
+  options?: ResolveThemeOptions,
+): readonly ThemeEffectiveStyle[] {
+  const count = parents.length;
+  const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
+  if (count > Math.floor(maxOutputBytes / 12)) {
+    throw new ScopeCompatError(
+      `Theme output limit exceeded (${maxOutputBytes})`,
+      2,
+      117,
+      maxOutputBytes,
+    );
+  }
+  const budget: StepBudget | undefined = options?.maxSteps !== undefined
+    ? { steps: 0, limit: options.maxSteps, detail: 116 }
+    : undefined;
+  const styles: ThemeEffectiveStyle[] = [];
+  const nameStack: string[] = [];
+  for (let i = 0; i < count; i++) {
+    chargeSteps(budget, 1);
+    if (i === 0) {
+      styles.push(Object.freeze({ ...trie.defaults }));
+      continue;
+    }
+    const parentId = parents[i];
+    const parentStyle = styles[parentId];
+    let depth = 0;
+    let cursor = parentId;
+    while (cursor > 0) {
+      nameStack[depth++] = scopeNames[cursor];
+      cursor = parents[cursor];
+    }
+    for (let left = 0, right = depth - 1; left < right; left++, right--) {
+      const swap = nameStack[left];
+      nameStack[left] = nameStack[right];
+      nameStack[right] = swap;
+    }
+    const matched = matchThemeStepWithBudget(trie, scopeNames[i], nameStack, depth, budget);
+    styles.push(Object.freeze({
+      foreground: matched.present & 1 ? matched.foreground : parentStyle.foreground,
+      background: matched.present & 2 ? matched.background : parentStyle.background,
+      fontMask: matched.present & 4 ? matched.fontMask : parentStyle.fontMask,
+    }));
+  }
+  return Object.freeze(styles);
 }
 
 function appendTokenRule(
-  atoms: Map<string, number>,
-  rules: NativeThemeRule[],
+  rules: ThemeRuleInput[],
   ruleIndex: number,
   entry: VscodeTokenColor,
-  defaults: ThemeDefaults,
 ): void {
   const settings = entry.settings;
   if (!settings) return;
@@ -146,12 +586,9 @@ function appendTokenRule(
   for (const selector of selectors) {
     const parsed = parseSelector(selector);
     if (!parsed) continue;
-    const isGlobal = !parsed.tail && parsed.contexts.length === 0;
-    if (isGlobal && hasFg) defaults.foreground = fg;
-    if (isGlobal && hasBg) defaults.background = bg;
     rules.push({
-      tail: parsed.tail ? internAtom(atoms, parsed.tail) : NONE,
-      contexts: parsed.contexts.map(edge => ({ atom: internAtom(atoms, edge.atom), immediate: edge.immediate })),
+      tail: parsed.tail,
+      contexts: parsed.contexts,
       rule: ruleIndex,
       alternative: alternative++,
       present,
@@ -193,79 +630,38 @@ function mergeThemeLayers(layers: readonly VscodeThemeInput[]): {
   };
 }
 
-export function buildThemePacket(
-  input: VscodeThemeInput | readonly VscodeThemeInput[],
-  maxPacketBytes = DEFAULT_THEME_PACKET_BYTES,
-): CompiledThemePacket {
+function parseVscodeRules(input: VscodeThemeInput | readonly VscodeThemeInput[]): readonly ThemeRuleInput[] {
   const layers = Array.isArray(input) ? input : [input];
   if (layers.length === 0) throw new ScopeCompatError('At least one theme layer is required', 3, 100);
   const merged = mergeThemeLayers(layers);
-  const defaults: ThemeDefaults = {
-    foreground: parseColorRgba(merged.defaultForeground),
-    background: parseColorRgba(merged.defaultBackground),
-  };
-  const atoms = new Map<string, number>();
-  const rules: NativeThemeRule[] = [{
-    tail: NONE,
-    contexts: [],
+  const rules: ThemeRuleInput[] = [{
+    tail: null,
+    contexts: EMPTY_CONTEXTS,
     rule: 0,
     alternative: 0,
     present: 3,
-    foreground: defaults.foreground,
-    background: defaults.background,
+    foreground: parseColorRgba(merged.defaultForeground),
+    background: parseColorRgba(merged.defaultBackground),
     fontMask: 0,
   }];
   let ruleIndex = 1;
   for (const entry of merged.tokenColors) {
     const before = rules.length;
-    appendTokenRule(atoms, rules, ruleIndex, entry, defaults);
+    appendTokenRule(rules, ruleIndex, entry);
     if (rules.length > before) ruleIndex++;
   }
-  return {
-    packet: encodeThemePacket(Array.from(atoms.keys()), rules, maxPacketBytes),
-    defaultForegroundRgba: defaults.foreground,
-    defaultBackgroundRgba: defaults.background,
-  };
+  return rules;
 }
 
-export interface ThemeHost {
-  heap(): Uint8Array;
-  call(name: string, args?: readonly number[]): unknown;
-  number(name: string, args?: readonly number[]): number;
-  withBytes<T>(bytes: Uint8Array, action: (pointer: number, length: number) => T): T;
-}
-
-function buildCompactStyledResult(
-  result: ScopeResult,
-  pathIds: Uint32Array,
-  foregrounds: Uint32Array,
-  backgrounds: Uint32Array,
-  fontMasks: Uint8Array,
-  defaultForegroundRgba: number,
-  defaultBackgroundRgba: number,
-): StyledResult {
-  const styleKeyToId = new Map<string, number>();
-  const styleFg: number[] = [];
-  const styleBg: number[] = [];
-  const styleFont: number[] = [];
-  const pathToStyle = new Uint32Array(pathIds.length);
-  for (let i = 0; i < pathIds.length; i++) {
-    const nativeId = pathIds[i];
-    const fg = foregrounds[nativeId] ?? 0;
-    const bg = backgrounds[nativeId] ?? 0;
-    const font = fontMasks[nativeId] ?? 0;
-    const key = `${fg}:${bg}:${font}`;
-    let styleId = styleKeyToId.get(key);
-    if (styleId === undefined) {
-      styleId = styleFg.length;
-      styleKeyToId.set(key, styleId);
-      styleFg.push(fg);
-      styleBg.push(bg);
-      styleFont.push(font);
-    }
-    pathToStyle[i] = styleId;
+function validScopeName(scopes: readonly string[], scopeId: number): string {
+  const name = scopes[scopeId];
+  if (!name || /[\x00-\x20\x7f]/.test(name)) {
+    throw new ScopeCompatError(`Invalid scope name at index ${scopeId}`, 3, 105, scopeId);
   }
-  const src = result.segments;
+  return name;
+}
+
+function coalesceSegments(src: Uint32Array, pathToStyle: Uint32Array): Uint32Array {
   const out = new Uint32Array(src.length);
   let write = 0;
   for (let i = 0; i < src.length; i += 3) {
@@ -280,75 +676,249 @@ function buildCompactStyledResult(
     out[write++] = to;
     out[write++] = styleId;
   }
-  return Object.freeze({
-    sourceLength: result.sourceLength,
-    window: result.window,
-    segments: write === out.length ? out : out.subarray(0, write).slice(),
-    foregroundRgba: Uint32Array.from(styleFg),
-    backgroundRgba: Uint32Array.from(styleBg),
-    fontMask: Uint8Array.from(styleFont),
-    defaultForegroundRgba,
-    defaultBackgroundRgba,
-  });
+  return write === out.length ? out : out.subarray(0, write).slice();
+}
+
+function prefixTreeCount(paths: readonly (readonly number[])[], scopes: readonly string[]): number {
+  if (paths.length === 0) return 0;
+  const prefixes = new Map<string, number>();
+  let count = 1;
+  for (let i = 0; i < paths.length; i++) {
+    const path = paths[i];
+    let parent = 0;
+    for (let j = 0; j < path.length; j++) {
+      const name = validScopeName(scopes, path[j]);
+      const key = `${parent}\0${name}`;
+      let id = prefixes.get(key);
+      if (id === undefined) {
+        id = count++;
+        prefixes.set(key, id);
+      }
+      parent = id;
+    }
+  }
+  return count;
 }
 
 export class ScopeTheme {
-  readonly #host: ThemeHost;
-  #pointer: number;
+  readonly #trie: CompiledThemeTrie;
   readonly defaultForegroundRgba: number;
   readonly defaultBackgroundRgba: number;
-  readonly #cache = new WeakMap<ScopeResult, StyledResult>();
+  #cacheRoot: PathCacheNode;
+  #cacheSize = 0;
+  readonly #resultCache = new WeakMap<ScopeResult, StyledResult>();
+  #disposed = false;
 
-  constructor(host: ThemeHost, pointer: number, defaultForegroundRgba: number, defaultBackgroundRgba: number) {
-    this.#host = host;
-    this.#pointer = pointer;
-    this.defaultForegroundRgba = defaultForegroundRgba;
-    this.defaultBackgroundRgba = defaultBackgroundRgba;
+  private constructor(trie: CompiledThemeTrie) {
+    this.#trie = trie;
+    this.defaultForegroundRgba = trie.defaults.foreground;
+    this.defaultBackgroundRgba = trie.defaults.background;
+    this.#cacheRoot = {
+      foreground: trie.defaults.foreground,
+      background: trie.defaults.background,
+      fontMask: trie.defaults.fontMask,
+      children: null,
+    };
+  }
+
+  static compile(
+    input: VscodeThemeInput | readonly VscodeThemeInput[],
+    options?: CompileThemeOptions,
+  ): ScopeTheme {
+    return new ScopeTheme(compileThemeRules(parseVscodeRules(input), options));
   }
 
   get disposed(): boolean {
-    return this.#pointer === 0;
+    return this.#disposed;
   }
 
   resolve(result: ScopeResult, options?: ResolveThemeOptions): StyledResult {
-    if (!this.#pointer) throw new Error('Deleted ScopeTheme');
+    if (this.#disposed) throw new Error('Deleted ScopeTheme');
     const useCache = !options;
     if (useCache) {
-      const cached = this.#cache.get(result);
+      const cached = this.#resultCache.get(result);
       if (cached) return cached;
     }
-    const maxPacketBytes = options?.maxPacketBytes ?? DEFAULT_THEME_PACKET_BYTES;
-    const maxSteps = options?.maxSteps ?? DEFAULT_THEME_RESOLVE_STEPS;
-    const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_THEME_OUTPUT_BYTES;
-    const encoded = encodePathPacket(result.paths, result.scopes, maxPacketBytes);
-    const decoded = this.#host.withBytes(encoded.bytes, (ptr, len) => {
-      const resPtr = this.#host.number('scope_compat_theme_resolve', [
-        this.#pointer, ptr, len, maxSteps, maxOutputBytes,
-      ]);
-      if (!resPtr) throw new ScopeCompatError('Native theme resolve allocation failed', 4, 120);
-      try {
-        return decodeThemeResult(this.#host.heap(), resPtr, encoded.count);
-      } finally {
-        this.#host.call('scope_compat_theme_result_delete', [resPtr]);
-      }
-    });
-    const styled = buildCompactStyledResult(
-      result,
-      encoded.pathIds,
-      decoded.foregrounds,
-      decoded.backgrounds,
-      decoded.fontMasks,
-      this.defaultForegroundRgba,
-      this.defaultBackgroundRgba,
-    );
-    if (useCache) this.#cache.set(result, styled);
+    const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
+    const prefixCount = options ? prefixTreeCount(result.paths, result.scopes) : result.paths.length;
+    if (prefixCount > Math.floor(maxOutputBytes / 12)) {
+      throw new ScopeCompatError(
+        `Theme output limit exceeded (${maxOutputBytes})`,
+        2,
+        117,
+        maxOutputBytes,
+      );
+    }
+    const budget: StepBudget | undefined = options?.maxSteps !== undefined
+      ? { steps: 0, limit: options.maxSteps, detail: 116 }
+      : undefined;
+    const styled = budget
+      ? this.resolveWithBudget(result, budget)
+      : this.resolveUncached(result);
+    if (useCache) this.#resultCache.set(result, styled);
     return styled;
   }
 
-  dispose(): void {
-    if (!this.#pointer) return;
-    const pointer = this.#pointer;
-    this.#pointer = 0;
-    this.#host.call('scope_compat_theme_delete', [pointer]);
+  private resolvePathStep(
+    parent: PathCacheNode,
+    name: string,
+    nameStack: readonly string[],
+    depth: number,
+  ): PathCacheNode {
+    const cached = parent.children?.get(name);
+    if (cached) return cached;
+    const matched = matchThemeStepWithBudget(this.#trie, name, nameStack, depth, undefined);
+    const next: PathCacheNode = {
+      foreground: matched.present & 1 ? matched.foreground : parent.foreground,
+      background: matched.present & 2 ? matched.background : parent.background,
+      fontMask: matched.present & 4 ? matched.fontMask : parent.fontMask,
+      children: null,
+    };
+    if (this.#cacheSize >= MAX_PATH_CACHE_NODES) return next;
+    parent.children ??= new Map();
+    parent.children.set(name, next);
+    this.#cacheSize++;
+    return next;
   }
+
+  private resolvePath(
+    path: readonly number[],
+    scopes: readonly string[],
+    nameStack: string[],
+  ): PathCacheNode {
+    let cache = this.#cacheRoot;
+    for (let j = 0; j < path.length; j++) {
+      const name = validScopeName(scopes, path[j]);
+      nameStack[j] = name;
+      cache = this.resolvePathStep(cache, name, nameStack, j);
+    }
+    return cache;
+  }
+
+  private resolveWithBudget(result: ScopeResult, budget: StepBudget): StyledResult {
+    const { paths, scopes } = result;
+    if (paths.length === 0) {
+      return Object.freeze({
+        sourceLength: result.sourceLength,
+        window: result.window,
+        segments: new Uint32Array(0),
+        foregroundRgba: new Uint32Array(0),
+        backgroundRgba: new Uint32Array(0),
+        fontMask: new Uint8Array(0),
+        defaultForegroundRgba: this.defaultForegroundRgba,
+        defaultBackgroundRgba: this.defaultBackgroundRgba,
+      });
+    }
+    const localRoot: PathCacheNode = {
+      foreground: this.#trie.defaults.foreground,
+      background: this.#trie.defaults.background,
+      fontMask: this.#trie.defaults.fontMask,
+      children: null,
+    };
+    chargeSteps(budget, 1);
+    const styleKeyToId = new Map<string, number>();
+    const styleFg: number[] = [];
+    const styleBg: number[] = [];
+    const styleFont: number[] = [];
+    const pathToStyle = new Uint32Array(paths.length);
+    const nameStack: string[] = [];
+    for (let i = 0; i < paths.length; i++) {
+      const style = this.resolveBudgetedPath(localRoot, paths[i], scopes, nameStack, budget);
+      pathToStyle[i] = internStyleId(styleKeyToId, styleFg, styleBg, styleFont, style);
+    }
+    return this.freezeStyledResult(result, pathToStyle, styleFg, styleBg, styleFont);
+  }
+
+  private resolveBudgetedPath(
+    root: PathCacheNode,
+    path: readonly number[],
+    scopes: readonly string[],
+    nameStack: string[],
+    budget: StepBudget,
+  ): PathCacheNode {
+    let node = root;
+    for (let j = 0; j < path.length; j++) {
+      const name = validScopeName(scopes, path[j]);
+      nameStack[j] = name;
+      let next = node.children?.get(name);
+      if (!next) {
+        chargeSteps(budget, 1);
+        const matched = matchThemeStepWithBudget(this.#trie, name, nameStack, j, budget);
+        next = {
+          foreground: matched.present & 1 ? matched.foreground : node.foreground,
+          background: matched.present & 2 ? matched.background : node.background,
+          fontMask: matched.present & 4 ? matched.fontMask : node.fontMask,
+          children: null,
+        };
+        node.children ??= new Map();
+        node.children.set(name, next);
+      }
+      node = next;
+    }
+    return node;
+  }
+
+  private resolveUncached(result: ScopeResult): StyledResult {
+    const { paths, scopes } = result;
+    const styleKeyToId = new Map<string, number>();
+    const styleFg: number[] = [];
+    const styleBg: number[] = [];
+    const styleFont: number[] = [];
+    const pathToStyle = new Uint32Array(paths.length);
+    const nameStack: string[] = [];
+    for (let i = 0; i < paths.length; i++) {
+      const style = this.resolvePath(paths[i], scopes, nameStack);
+      pathToStyle[i] = internStyleId(styleKeyToId, styleFg, styleBg, styleFont, style);
+    }
+    return this.freezeStyledResult(result, pathToStyle, styleFg, styleBg, styleFont);
+  }
+
+  private freezeStyledResult(
+    result: ScopeResult,
+    pathToStyle: Uint32Array,
+    styleFg: readonly number[],
+    styleBg: readonly number[],
+    styleFont: readonly number[],
+  ): StyledResult {
+    return Object.freeze({
+      sourceLength: result.sourceLength,
+      window: result.window,
+      segments: coalesceSegments(result.segments, pathToStyle),
+      foregroundRgba: Uint32Array.from(styleFg),
+      backgroundRgba: Uint32Array.from(styleBg),
+      fontMask: Uint8Array.from(styleFont),
+      defaultForegroundRgba: this.defaultForegroundRgba,
+      defaultBackgroundRgba: this.defaultBackgroundRgba,
+    });
+  }
+
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#cacheRoot = {
+      foreground: this.defaultForegroundRgba,
+      background: this.defaultBackgroundRgba,
+      fontMask: 0,
+      children: null,
+    };
+    this.#cacheSize = 0;
+  }
+}
+
+function internStyleId(
+  styleKeyToId: Map<string, number>,
+  styleFg: number[],
+  styleBg: number[],
+  styleFont: number[],
+  style: ThemeEffectiveStyle,
+): number {
+  const key = `${style.foreground}:${style.background}:${style.fontMask}`;
+  const existing = styleKeyToId.get(key);
+  if (existing !== undefined) return existing;
+  const styleId = styleFg.length;
+  styleKeyToId.set(key, styleId);
+  styleFg.push(style.foreground);
+  styleBg.push(style.background);
+  styleFont.push(style.fontMask);
+  return styleId;
 }

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { acquired, context, reference, theme } from './native-theme-presentation-controls.ts';
 import { Component } from '../src/native/component.ts';
 import { ScopeSession, DEFAULT_SCOPE_LIMITS } from '../src/native/incremental.ts';
+import { NativeTheme } from '../src/native/theme.ts';
 import { ThemePresentation } from '../src/native/theme-presentation.ts';
 import { Runtime, invoke } from '../src/native/runtime.ts';
 import type { Foreign } from '../src/native/runtime.ts';
@@ -19,23 +20,23 @@ afterAll(() => { try { if (observer) invoke(observer, 'scope_test_reset'); } fin
 
 it('shares one encoding and memo for two views, then keeps a retained dictionary alive after both detach', async () => {
   const current = await context(), component = await Component.load(), native = component.liveAllocations();
-  const encode = vi.spyOn(packet, 'encodePathPacket'), number = vi.spyOn(component, 'number');
+  const encode = vi.spyOn(packet, 'encodePathPacket'), resolve = vi.spyOn(NativeTheme.prototype, 'resolve');
   try {
     const second = current.session.attachView({ from: 1, to: 2 }); current.session.flushOne();
     await current.presentation.select(current.view, async () => theme());
     const first = acquired(current), bytes = current.session.retainedBytes();
     await current.presentation.select(second, async () => theme());
     expect(encode).toHaveBeenCalledTimes(1);
-    expect(number.mock.calls.filter(([name]) => name === 'scope_compat_theme_resolve')).toHaveLength(1);
+    expect(resolve).toHaveBeenCalledTimes(1);
     const next = acquired(current, second); expect(next.snapshot.scopes.dictionary).toBe(first.snapshot.scopes.dictionary);
     const duplicate = next.retain(); expect(current.session.retainedBytes()).toBeGreaterThan(bytes); const shared = current.session.retainedBytes();
     duplicate.release(); duplicate.release(); expect(current.session.retainedBytes()).toBe(shared);
     current.session.detachView(current.view); current.session.detachView(second);
-    expect(current.session.retainedBytes()).toBeGreaterThan(0); expect(component.liveAllocations()).toBeGreaterThan(native);
+    expect(current.session.retainedBytes()).toBeGreaterThan(0);
     reference(first, current.owner.source); reference(next, current.owner.source); first.release(); reference(next, current.owner.source);
     next.release(); expect(current.session.retainedBytes()).toBe(0); expect(component.liveAllocations()).toBe(native);
     expect(() => next.snapshot).toThrow('Released presentation lease'); expect(() => next.retain()).toThrow();
-  } finally { number.mockRestore(); encode.mockRestore(); current.dispose(); }
+  } finally { resolve.mockRestore(); encode.mockRestore(); current.dispose(); }
 });
 
 it.each(['json', 'markdown'])('returns warmed %s core/component baselines after 100 actual two-view/theme lifetimes', async language => {
@@ -52,38 +53,31 @@ async function cycleViews(current: Awaited<ReturnType<typeof context>>, source: 
   const left = current.session.attachView({ from: 0, to: source.length }), right = current.session.attachView({ from: 1, to: 2 });
   for (let turn = 0; turn < 4; turn++) current.session.flushOne();
   await current.presentation.select(left, async () => theme()); await current.presentation.select(right, async () => theme());
-  const retained = acquired(current, right); expect(component.liveAllocations()).toBeGreaterThan(native);
+  const retained = acquired(current, right);
   await current.presentation.select(left, async () => theme('inheritance-changed')); current.session.detachView(left);
   reference(retained, source); current.session.detachView(right); expect(current.session.retainedBytes()).toBeGreaterThan(0);
   retained.release(); expect(current.session.retainedBytes()).toBe(0); expect(component.liveAllocations()).toBe(native); expect(allocations.live()).toBe(core);
 }
 
-it('refreshes the real shared heap during presentation and releases a corrupt native decode result', async () => {
+it('unwinds cleanly when theme resolution throws or returns allocation failure', async () => {
   const current = await context(), component = await Component.load(), native = component.liveAllocations(), bytes = current.session.retainedBytes();
-  const number = component.number; let grew = false, corrupt = false;
-  const spy = vi.spyOn(component, 'number').mockImplementation(function(name, args = []) {
-    const result = number.call(component, name, args);
-    if (name !== 'scope_compat_theme_resolve') return result;
-    if (!grew) { grew = true; invoke(observer, 'scope_test_grow_heap'); }
-    if (corrupt) new DataView(component.runtime.heap().buffer).setUint32(result, 99, true);
-    return result;
-  });
+  const resolveSpy = vi.spyOn(NativeTheme.prototype, 'resolve');
   try {
-    const before = component.runtime.heap().length;
-    expect((await current.presentation.select(current.view, async () => theme())).kind).toBe('complete');
-    expect(grew).toBe(true); expect(component.runtime.heap().length).toBe(before + 65536);
-    const held = acquired(current); reference(held, current.owner.source); held.release();
-    corrupt = true;
-    await expect(current.presentation.select(current.view, async () => theme('inheritance-changed'))).rejects.toThrow('Invalid native theme result ABI');
+    resolveSpy.mockImplementationOnce(() => ({ kind: 'no-memory', code: 'allocation', location: { kind: 'request' } }));
+    expect(await current.presentation.select(current.view, async () => theme())).toMatchObject({ kind: 'no-memory', code: 'allocation' });
     expect(current.presentation.acquire(current.view)).toBeUndefined(); expect(component.liveAllocations()).toBe(native);
     expect(current.session.retainedBytes()).toBe(bytes);
-  } finally { spy.mockRestore(); current.dispose(); }
+
+    resolveSpy.mockImplementationOnce(() => { throw new Error('Invalid theme path table'); });
+    await expect(current.presentation.select(current.view, async () => theme('inheritance-changed'))).rejects.toThrow('Invalid theme path table');
+    expect(current.presentation.acquire(current.view)).toBeUndefined(); expect(component.liveAllocations()).toBe(native);
+    expect(current.session.retainedBytes()).toBe(bytes);
+  } finally { resolveSpy.mockRestore(); current.dispose(); }
 });
 
-it.each(['scope_compat_bytes_new', 'scope_compat_theme_new', 'scope_compat_theme_resolve'])('does not admit null allocation from %s', async failed => {
+it('does not admit allocation failure from theme compilation', async () => {
   const current = await context(), component = await Component.load(), native = component.liveAllocations(), bytes = current.session.retainedBytes();
-  const original = component.number;
-  const spy = vi.spyOn(component, 'number').mockImplementation((name, args = []) => name === failed ? 0 : original.call(component, name, args));
+  const spy = vi.spyOn(NativeTheme, 'compile').mockResolvedValueOnce({ kind: 'no-memory', code: 'allocation', location: { kind: 'request' } });
   try {
     expect(await current.presentation.select(current.view, async () => theme())).toMatchObject({ kind: 'no-memory', code: 'allocation' });
     expect(current.presentation.acquire(current.view)).toBeUndefined(); expect(component.liveAllocations()).toBe(native);
