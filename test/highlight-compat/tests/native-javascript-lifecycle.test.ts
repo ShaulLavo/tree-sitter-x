@@ -1,8 +1,5 @@
-import { afterAll, beforeAll, expect, it } from 'vitest';
-import { readFile } from 'node:fs/promises';
+import { expect, it } from 'vitest';
 import { Component } from '../src/native/component.ts';
-import { Runtime, invoke } from '../src/native/runtime.ts';
-import type { Foreign } from '../src/native/runtime.ts';
 import { ScopeSession } from '../src/native/incremental.ts';
 import { decodedSnapshot } from '../src/native/scope-output.ts';
 import { ThemePresentation } from '../src/native/theme-presentation.ts';
@@ -13,17 +10,9 @@ import { observe } from './native-theme-presentation-controls.ts';
 import { theme } from './native-product-controls.ts';
 import type { Root } from './native-javascript-root-controls.ts';
 import { roots, usingRoot, decoded } from './native-javascript-root-controls.ts';
+import { useScopeTestObserver } from './native-observer-hooks.ts';
 
-const allocations = observeRuntimeAllocations();
-let observer: Foreign | undefined;
-beforeAll(async () => {
-  const runtime = await Runtime.load();
-  observer = await runtime.extension(new WebAssembly.Module(await readFile(new URL('../../../lib/scope-compat/build/scope-test-observer.wasm', import.meta.url))));
-  invoke(observer, 'scope_test_install');
-});
-afterAll(() => {
-  try { if (observer) invoke(observer, 'scope_test_reset'); } finally { allocations.restore(); }
-});
+const allocations = useScopeTestObserver(observeRuntimeAllocations());
 
 const ownerCycles = roots.flatMap(identity => Array.from({ length: 20 }, (_, index) => ({ ...identity, cycle: index + 1 })));
 

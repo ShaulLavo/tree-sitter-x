@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { observeRuntimeAllocations } from './native-markdown-observer.ts';
+import { installScopeTestObserver } from './native-observer.ts';
 import { Runtime, foreign, invoke, release } from '../src/native/runtime.ts';
 import { MarkdownPilotDocument } from '../src/native/markdown.ts';
 import { MarkdownResolver } from '../src/native/markdown-resolver.ts';
@@ -11,8 +12,7 @@ import { digest } from '../src/native/component-inputs.ts';
 
 const allocations = observeRuntimeAllocations();
 const runtime = await Runtime.load();
-const observer = await runtime.extension(new WebAssembly.Module(await readFile(new URL('../../../lib/scope-compat/build/scope-test-observer.wasm', import.meta.url))));
-invoke(observer, 'scope_test_install');
+const observer = await installScopeTestObserver(runtime);
 const proto = foreign(foreign(runtime.binding.Parser).prototype), originalParse = proto.parse;
 const resolverCall = MarkdownResolver.prototype.call;
 let parses = 0, sets = 0;

@@ -1,32 +1,20 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { nativeDocument, nativeScopes } from '../src/native/adapter.ts';
 import { Component } from '../src/native/component.ts';
 import type { NativePack } from '../src/native/component.ts';
 import type { DecodedResult } from '../src/native/decode.ts';
 import { PilotDocument } from '../src/native/owner.ts';
 import { loadLanguagePack } from '../src/native/packs.ts';
-import { Runtime, invoke } from '../src/native/runtime.ts';
-import type { Foreign } from '../src/native/runtime.ts';
 import { referenceTheme, styleForScopes } from '../src/baselines/theme.ts';
 import type { StyleReference } from '../src/baselines/theme.ts';
 import { ORACLE_THEMES } from '../src/oracles/pins.ts';
 import type { CompleteResult } from '../src/schema.ts';
 import { parseResult } from '../src/validate.ts';
 import { observeRuntimeAllocations } from './native-observer.ts';
+import { useScopeTestObserver } from './native-observer-hooks.ts';
 
-const allocations = observeRuntimeAllocations();
-let observer: Foreign | undefined;
-beforeAll(async () => {
-  const runtime = await Runtime.load();
-  observer = await runtime.extension(new WebAssembly.Module(await readFile(new URL('../../../lib/scope-compat/build/scope-test-observer.wasm', import.meta.url))));
-  invoke(observer, 'scope_test_install');
-});
-afterAll(() => {
-  try { if (observer) invoke(observer, 'scope_test_reset'); }
-  finally { allocations.restore(); }
-});
+const allocations = useScopeTestObserver(observeRuntimeAllocations());
 
 const exactSources = [
   { label: 'empty', source: '', bytes: '', length: 0 },

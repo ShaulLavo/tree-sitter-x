@@ -5,7 +5,8 @@ import { PilotDocument } from '../src/native/owner.ts';
 import { nativeDocument, nativeScopes } from '../src/native/adapter.ts';
 import { explainDocument } from '../src/native/evidence.ts';
 import { ScopeSession } from '../src/native/incremental.ts';
-import { roots, usingRoot, decoded, intervals, pathAt, clip, scoped } from './native-javascript-root-controls.ts';
+import { roots, usingRoot, decoded, intervals, clip, scoped } from './native-javascript-root-controls.ts';
+import { scopesAt } from './native-scope-controls.ts';
 import type { Root } from './native-javascript-root-controls.ts';
 
 it.each(roots)('loads the real experimental $language root', async identity => {
@@ -24,7 +25,7 @@ it.each(roots)('preserves $language declaration, call, object and template ances
   const source = 'import { fetch as grab } from "api";\nexport const store = { size: 7 };\nconst later = (entry = 3) => store.size + entry;\ngrab(later());\nconst caption = `size: ${later(9)}`;\n';
   await usingRoot(identity, source, (pack, owner) => {
     const result = decoded(pack, owner);
-    const at = (text: string, names: readonly string[]) => expect(pathAt(pack, result, source.indexOf(text)))
+    const at = (text: string, names: readonly string[]) => expect(scopesAt(pack, result, source.indexOf(text)))
       .toEqual(scoped(identity, names));
     at('fetch', ['meta.import', 'meta.block', 'variable.other.readwrite']);
     at('grab', ['meta.import', 'meta.block', 'variable.other.readwrite.alias']);
@@ -33,7 +34,7 @@ it.each(roots)('preserves $language declaration, call, object and template ances
     at('later', ['meta.var.expr', 'meta.var-single-variable.expr', 'meta.definition.variable', 'variable.other.constant', 'entity.name.function']);
     at('entry', ['meta.var.expr', 'meta.arrow', 'meta.parameters', 'variable.parameter']);
     const callee = source.lastIndexOf('later');
-    expect(pathAt(pack, result, callee)).toEqual(scoped(identity,
+    expect(scopesAt(pack, result, callee)).toEqual(scoped(identity,
       ['meta.var.expr', 'string.template', 'meta.template.expression', 'meta.embedded.line', 'meta.function-call', 'entity.name.function']));
     for (const window of [{ start: callee, end: callee + 3 }, { start: 0, end: 0 }, { start: source.length, end: source.length }]) clip(pack, owner, result, window);
   });
@@ -44,15 +45,15 @@ it('keeps repeated JSX ancestors, attribute gaps, entity interiors and plain nam
   await usingRoot(roots[1], source, (pack, owner) => {
     const result = decoded(pack, owner);
     const base = ['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.without-attributes.js.jsx', 'meta.jsx.children.js.jsx', 'meta.tag.js.jsx'];
-    expect(pathAt(pack, result, source.indexOf('title='))).toEqual(base.concat(['meta.tag.attributes.js.jsx', 'entity.other.attribute-name.js.jsx']));
-    expect(pathAt(pack, result, source.indexOf('entries.length'))).toEqual(base.concat(['meta.tag.attributes.js.jsx', 'meta.embedded.expression.js.jsx', 'variable.other.object.js.jsx']));
+    expect(scopesAt(pack, result, source.indexOf('title='))).toEqual(base.concat(['meta.tag.attributes.js.jsx', 'entity.other.attribute-name.js.jsx']));
+    expect(scopesAt(pack, result, source.indexOf('entries.length'))).toEqual(base.concat(['meta.tag.attributes.js.jsx', 'meta.embedded.expression.js.jsx', 'variable.other.object.js.jsx']));
     const child = base.concat(['meta.jsx.children.js.jsx']);
-    expect(pathAt(pack, result, source.indexOf('&amp;'))).toEqual(child.concat(['constant.character.entity.js.jsx', 'punctuation.definition.entity.js.jsx']));
-    expect(pathAt(pack, result, source.indexOf('&amp;') + 2)).toEqual(child.concat(['constant.character.entity.js.jsx']));
-    expect(pathAt(pack, result, source.indexOf('&amp;') + 4)).toEqual(child.concat(['constant.character.entity.js.jsx', 'punctuation.definition.entity.js.jsx']));
+    expect(scopesAt(pack, result, source.indexOf('&amp;'))).toEqual(child.concat(['constant.character.entity.js.jsx', 'punctuation.definition.entity.js.jsx']));
+    expect(scopesAt(pack, result, source.indexOf('&amp;') + 2)).toEqual(child.concat(['constant.character.entity.js.jsx']));
+    expect(scopesAt(pack, result, source.indexOf('&amp;') + 4)).toEqual(child.concat(['constant.character.entity.js.jsx', 'punctuation.definition.entity.js.jsx']));
     const inner = source.indexOf('key=');
-    expect(pathAt(pack, result, inner).filter(name => name === 'meta.jsx.children.js.jsx')).toHaveLength(2);
-    expect(pathAt(pack, result, source.indexOf('<br') + 3)).toEqual(base.slice(0, 4).concat(['meta.tag.js.jsx', 'meta.tag.attributes.js.jsx']));
+    expect(scopesAt(pack, result, inner).filter(name => name === 'meta.jsx.children.js.jsx')).toHaveLength(2);
+    expect(scopesAt(pack, result, source.indexOf('<br') + 3)).toEqual(base.slice(0, 4).concat(['meta.tag.js.jsx', 'meta.tag.attributes.js.jsx']));
     clip(pack, owner, result, { start: inner, end: inner + 2 });
   });
 });
@@ -65,7 +66,7 @@ const tagNames = [
 ];
 it.each(tagNames)('classifies fresh ASCII tag $name by grammar text rather than a name list', async ({ name, component }) => {
   await usingRoot(roots[1], `const shown = <${name}/>;`, (pack, owner) => {
-    const scopes = pathAt(pack, decoded(pack, owner), owner.source.indexOf(name));
+    const scopes = scopesAt(pack, decoded(pack, owner), owner.source.indexOf(name));
     expect(scopes).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.js.jsx', 'entity.name.tag.js.jsx'].concat(component ? ['support.class.component.js.jsx'] : []));
   });
 });
@@ -74,8 +75,8 @@ it.each(roots)('preserves $language BOM, CRLF and split-surrogate windows', asyn
   const source = '\ufeffconst label = "🧭é";\r\nconst shown = `🪵${label}`;\r\n// astral 🌲\r\nshown';
   await usingRoot(identity, source, (pack, owner) => {
     const result = decoded(pack, owner);
-    expect(pathAt(pack, result, 0)).toEqual([identity.root]);
-    expect(pathAt(pack, result, source.indexOf('//'))).toEqual([identity.root, `comment.line.double-slash${identity.suffix}`, `punctuation.definition.comment${identity.suffix}`]);
+    expect(scopesAt(pack, result, 0)).toEqual([identity.root]);
+    expect(scopesAt(pack, result, source.indexOf('//'))).toEqual([identity.root, `comment.line.double-slash${identity.suffix}`, `punctuation.definition.comment${identity.suffix}`]);
     const positions = [0, source.indexOf('🧭') + 1, source.indexOf('é') + 1, source.indexOf('\r'), source.indexOf('\n'), source.indexOf('//') + 1];
     for (const start of positions) clip(pack, owner, result, { start, end: start + 1 });
     expect(intervals(pack, result).filter(row => ['\r\n', '\n'].includes(source.slice(row.from, row.to))).every(row => row.scopes.length === 0)).toBe(true);
@@ -94,8 +95,8 @@ it.each(roots)('uses the bounded $language newline recovery only for accepted AS
     const source = `const waiting = "unfinished${ending}const result = 90;${ending}`;
     await usingRoot(identity, source, (pack, owner) => {
       const result = decoded(pack, owner), marker = source.indexOf(ending) - 1;
-      expect(pathAt(pack, result, marker)).toEqual([identity.root, `meta.var.expr${identity.suffix}`, `string.quoted.double${identity.suffix}`, `invalid.illegal.newline${identity.suffix}`]);
-      expect(pathAt(pack, result, source.indexOf('result'))).toEqual(scoped(identity,
+      expect(scopesAt(pack, result, marker)).toEqual([identity.root, `meta.var.expr${identity.suffix}`, `string.quoted.double${identity.suffix}`, `invalid.illegal.newline${identity.suffix}`]);
+      expect(scopesAt(pack, result, source.indexOf('result'))).toEqual(scoped(identity,
         ['meta.var.expr', 'meta.var-single-variable.expr', 'meta.definition.variable', 'variable.other.constant']));
       clip(pack, owner, result, { start: marker, end: marker + ending.length + 1 });
     });
@@ -115,9 +116,9 @@ it('recovers the reviewed terminal open call/object/array family with fresh name
   const source = 'const unfinished = invoke({ amount: [8, 900,\r\n';
   await usingRoot(roots[0], source, (pack, owner) => {
     const result = decoded(pack, owner);
-    expect(pathAt(pack, result, source.indexOf('invoke'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.function-call.js', 'entity.name.function.js']);
-    expect(pathAt(pack, result, source.indexOf('900'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js', 'meta.array.literal.js', 'constant.numeric.decimal.js']);
-    expect(pathAt(pack, result, source.length - 1)).toEqual([]);
+    expect(scopesAt(pack, result, source.indexOf('invoke'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.function-call.js', 'entity.name.function.js']);
+    expect(scopesAt(pack, result, source.indexOf('900'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js', 'meta.array.literal.js', 'constant.numeric.decimal.js']);
+    expect(scopesAt(pack, result, source.length - 1)).toEqual([]);
     clip(pack, owner, result, { start: source.indexOf('900'), end: source.indexOf('900') + 1 });
   });
 });
@@ -125,13 +126,13 @@ it('recovers the reviewed terminal open call/object/array family with fresh name
 it('recovers terminal JSX call and attribute-string shapes without treating string text as code', async () => {
   await usingRoot(roots[1], 'const shown = <Card value={invoke(80,\n', (pack, owner) => {
     const result = decoded(pack, owner);
-    expect(pathAt(pack, result, owner.source.indexOf('Card'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.js.jsx', 'entity.name.tag.js.jsx', 'support.class.component.js.jsx']);
-    expect(pathAt(pack, result, owner.source.indexOf('80'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.js.jsx', 'meta.tag.attributes.js.jsx', 'meta.embedded.expression.js.jsx', 'constant.numeric.decimal.js.jsx']);
+    expect(scopesAt(pack, result, owner.source.indexOf('Card'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.js.jsx', 'entity.name.tag.js.jsx', 'support.class.component.js.jsx']);
+    expect(scopesAt(pack, result, owner.source.indexOf('80'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.js.jsx', 'meta.tag.attributes.js.jsx', 'meta.embedded.expression.js.jsx', 'constant.numeric.decimal.js.jsx']);
   });
   await usingRoot(roots[1], 'const shown = <div title="unfinished\n  {value}\n', (pack, owner) => {
     const result = decoded(pack, owner);
-    expect(pathAt(pack, result, owner.source.indexOf('{value}'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.js.jsx', 'meta.tag.attributes.js.jsx', 'string.quoted.double.js.jsx']);
-    expect(pathAt(pack, result, owner.source.indexOf('\n'))).toEqual([]);
+    expect(scopesAt(pack, result, owner.source.indexOf('{value}'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.js.jsx', 'meta.tag.attributes.js.jsx', 'string.quoted.double.js.jsx']);
+    expect(scopesAt(pack, result, owner.source.indexOf('\n'))).toEqual([]);
   });
 });
 
@@ -140,49 +141,49 @@ it('keeps JSX member tag names, built-in declaration names, object constructors 
   await usingRoot(roots[1], jsxSource, (pack, owner) => {
     const result = decoded(pack, owner);
     for (const token of ['UI', 'Menu', 'Item', 'Promise', 'then', 'NaN.Menu.Item']) {
-      expect(pathAt(pack, result, jsxSource.indexOf(token))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.js.jsx', 'entity.name.tag.js.jsx', 'support.class.component.js.jsx']);
+      expect(scopesAt(pack, result, jsxSource.indexOf(token))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.tag.js.jsx', 'entity.name.tag.js.jsx', 'support.class.component.js.jsx']);
     }
-    expect(pathAt(pack, result, jsxSource.indexOf('ui.menu'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'variable.other.object.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('.menu'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'punctuation.accessor.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('menu.item'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'variable.other.object.property.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('item;'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'variable.other.property.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('ui.menu'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'variable.other.object.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('.menu'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'punctuation.accessor.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('menu.item'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'variable.other.object.property.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('item;'))).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'variable.other.property.js.jsx']);
     const trailingAt = jsxSource.indexOf('a: 1,');
-    expect(pathAt(pack, result, trailingAt)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx', 'meta.object-literal.key.js.jsx']);
-    expect(pathAt(pack, result, trailingAt + 4)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'punctuation.separator.comma.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('1   };') + 2)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('\n  };') + 2)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('{}   };') + 3)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('{ a   };') + 4)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('...a   };') + 5)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('{NaN}') + 1)).toContain('constant.language.nan.js.jsx');
-    expect(pathAt(pack, result, jsxSource.indexOf('throw NaN;') + 6)).toEqual(['source.js.jsx', 'constant.language.nan.js.jsx']);
-    expect(pathAt(pack, result, jsxSource.indexOf('...Infinity') + 3)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.array.literal.js.jsx', 'constant.language.infinity.js.jsx']);
+    expect(scopesAt(pack, result, trailingAt)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx', 'meta.object-literal.key.js.jsx']);
+    expect(scopesAt(pack, result, trailingAt + 4)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'punctuation.separator.comma.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('1   };') + 2)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('\n  };') + 2)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('{}   };') + 3)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('{ a   };') + 4)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('...a   };') + 5)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.objectliteral.js.jsx', 'meta.object.member.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('{NaN}') + 1)).toContain('constant.language.nan.js.jsx');
+    expect(scopesAt(pack, result, jsxSource.indexOf('throw NaN;') + 6)).toEqual(['source.js.jsx', 'constant.language.nan.js.jsx']);
+    expect(scopesAt(pack, result, jsxSource.indexOf('...Infinity') + 3)).toEqual(['source.js.jsx', 'meta.var.expr.js.jsx', 'meta.array.literal.js.jsx', 'constant.language.infinity.js.jsx']);
   });
   const jsSource = '//\n/**/\nlet NaN = 0;\nconst Infinity = 1;\nfunction NaN() {}\nconst o = { constructor() {}, a: 1, b: 2, c: 3 };\nconst trailing = { a: 1, };\nconst spaced = { a: 1   };\nconst multiline = { a: 1\n  };\nconst methodObj = { a() {}   };\nconst shorthand = { a   };\nconst spreadObj = { ...a   };\nconst value = ui.menu.item;\nobj?.run();\nthrow NaN;\nconst spread = [...Infinity];\n';
   await usingRoot(roots[0], jsSource, (pack, owner) => {
     const result = decoded(pack, owner);
-    expect(pathAt(pack, result, 0)).toEqual(['source.js', 'comment.line.double-slash.js', 'punctuation.definition.comment.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('/**/'))).toEqual(['source.js', 'comment.block.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('NaN = 0'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.var-single-variable.expr.js', 'meta.definition.variable.js', 'variable.other.readwrite.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('Infinity = 1'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.var-single-variable.expr.js', 'meta.definition.variable.js', 'variable.other.constant.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('NaN()'))).toEqual(['source.js', 'entity.name.function.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('constructor'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'entity.name.function.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('b: 2'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js', 'meta.object-literal.key.js']);
+    expect(scopesAt(pack, result, 0)).toEqual(['source.js', 'comment.line.double-slash.js', 'punctuation.definition.comment.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('/**/'))).toEqual(['source.js', 'comment.block.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('NaN = 0'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.var-single-variable.expr.js', 'meta.definition.variable.js', 'variable.other.readwrite.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('Infinity = 1'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.var-single-variable.expr.js', 'meta.definition.variable.js', 'variable.other.constant.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('NaN()'))).toEqual(['source.js', 'entity.name.function.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('constructor'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'entity.name.function.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('b: 2'))).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js', 'meta.object-literal.key.js']);
     const trailingAt = jsSource.indexOf('a: 1, };');
-    expect(pathAt(pack, result, trailingAt)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js', 'meta.object-literal.key.js']);
-    expect(pathAt(pack, result, trailingAt + 4)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'punctuation.separator.comma.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('1   };') + 2)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('\n  };') + 2)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('{}   };') + 3)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('{ a   };') + 4)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('...a   };') + 5)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('ui.menu'))).toEqual(['source.js', 'meta.var.expr.js', 'variable.other.object.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('.menu'))).toEqual(['source.js', 'meta.var.expr.js', 'punctuation.accessor.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('menu.item'))).toEqual(['source.js', 'meta.var.expr.js', 'variable.other.object.property.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('item;'))).toEqual(['source.js', 'meta.var.expr.js', 'variable.other.property.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('run()'))).toEqual(['source.js', 'meta.function-call.js', 'entity.name.function.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('throw NaN;') + 6)).toEqual(['source.js', 'constant.language.nan.js']);
-    expect(pathAt(pack, result, jsSource.indexOf('...Infinity') + 3)).toEqual(['source.js', 'meta.var.expr.js', 'meta.array.literal.js', 'constant.language.infinity.js']);
+    expect(scopesAt(pack, result, trailingAt)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js', 'meta.object-literal.key.js']);
+    expect(scopesAt(pack, result, trailingAt + 4)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'punctuation.separator.comma.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('1   };') + 2)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('\n  };') + 2)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('{}   };') + 3)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('{ a   };') + 4)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('...a   };') + 5)).toEqual(['source.js', 'meta.var.expr.js', 'meta.objectliteral.js', 'meta.object.member.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('ui.menu'))).toEqual(['source.js', 'meta.var.expr.js', 'variable.other.object.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('.menu'))).toEqual(['source.js', 'meta.var.expr.js', 'punctuation.accessor.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('menu.item'))).toEqual(['source.js', 'meta.var.expr.js', 'variable.other.object.property.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('item;'))).toEqual(['source.js', 'meta.var.expr.js', 'variable.other.property.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('run()'))).toEqual(['source.js', 'meta.function-call.js', 'entity.name.function.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('throw NaN;') + 6)).toEqual(['source.js', 'constant.language.nan.js']);
+    expect(scopesAt(pack, result, jsSource.indexOf('...Infinity') + 3)).toEqual(['source.js', 'meta.var.expr.js', 'meta.array.literal.js', 'constant.language.infinity.js']);
   });
 });
 
