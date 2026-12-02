@@ -24,6 +24,7 @@
     "3ee8bb4de14e7ddc": 1,
     "3efbe08bedc2b1dd": 1,
     "49c2478ed1ba829e": 1,
+    "4b97e4047aaf3e23": 1,
     "4c0286b5812fbfab": 1,
     "4c9cf3b62a056c0f": 1,
     "4f3d30c1b0b29891": 1,
@@ -60,12 +61,14 @@
     "c83560b5d0d5a3fb": 1,
     "d3eeae3515fa209b": 1,
     "d58117baad30d536": 1,
+    "db761ca0bc33b33e": 1,
     "dd5fcd646b8f4105": 1,
     "ec8d2ee3411afafb": 1,
     "efa288c78759e085": 1,
     "f4296c77496018b1": 1,
     "f59840d12afcfeeb": 1,
-    "fa968aaa5384fa25": 1
+    "fa968aaa5384fa25": 1,
+    "fe762aa4d0578868": 1
   },
   "reasons": {
     "053dc7f9e8645988": "Pre-existing clone in lib/binding_rust/lib.rs:1091-1157 and 1215-1281; deferred from quality-gate rollout",
@@ -91,6 +94,7 @@
     "3ee8bb4de14e7ddc": "Pre-existing clone in lib/binding_rust/lib.rs:1133-1157 and 1373-1397; deferred from quality-gate rollout",
     "3efbe08bedc2b1dd": "Pre-existing clone in crates/cli/src/tests/query_test.rs:2781-2804 and 2815-2837; deferred from quality-gate rollout",
     "49c2478ed1ba829e": "Pre-existing clone in lib/binding_rust/lib.rs:993-1026 and 1122-1155; deferred from quality-gate rollout",
+    "4b97e4047aaf3e23": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/loader/src/loader.rs:1639-1671 and crates/xtask/src/build_wasm.rs:565-597; consolidating would fork it from upstream sync; upstream keeps the loader wasi-sdk/binaryen installers private, so xtask carries its own copy",
     "4c0286b5812fbfab": "Pre-existing clone in crates/cli/src/version.rs:250-270 and 385-405; deferred from quality-gate rollout",
     "4c9cf3b62a056c0f": "Pre-existing clone in crates/generate/src/node_types.rs:1593-1614 and 1728-1749; deferred from quality-gate rollout",
     "4f3d30c1b0b29891": "Pre-existing clone in crates/generate/src/prepare_grammar.rs:735-748 and 802-815; deferred from quality-gate rollout",
@@ -127,11 +131,13 @@
     "c83560b5d0d5a3fb": "Pre-existing clone in lib/binding_web/test/query.test.ts:88-99 and 106-117; deferred from quality-gate rollout",
     "d3eeae3515fa209b": "Pre-existing clone in crates/highlight/src/c_lib.rs:269-283 and 298-313; deferred from quality-gate rollout",
     "d58117baad30d536": "Pre-existing clone in lib/binding_rust/lib.rs:3696-3712 and 3712-3728; deferred from quality-gate rollout",
+    "db761ca0bc33b33e": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/loader/src/loader.rs:1672-1700 and crates/xtask/src/build_wasm.rs:598-626; consolidating would fork it from upstream sync; upstream keeps the loader wasi-sdk/binaryen installers private, so xtask carries its own copy",
     "dd5fcd646b8f4105": "Pre-existing clone in crates/generate/src/node_types.rs:1468-1482 and 1707-1721; deferred from quality-gate rollout",
     "ec8d2ee3411afafb": "Intentional standalone parser template copy of array.h (crates/generate/src/templates/array.h:205-231 and lib/src/array.h:205-231)",
     "efa288c78759e085": "Pre-existing clone in crates/cli/src/tests/query_test.rs:6527-6540 and 6554-6567; deferred from quality-gate rollout",
     "f4296c77496018b1": "Pre-existing clone in crates/config/src/tree_sitter_config.rs:44-61 and crates/generate/src/generate.rs:126-143; deferred from quality-gate rollout",
     "f59840d12afcfeeb": "Pre-existing clone in crates/highlight/src/c_lib.rs:269-283 and 333-348; deferred from quality-gate rollout",
-    "fa968aaa5384fa25": "Pre-existing clone in lib/src/wasm_store.c:1710-1720 and 1794-1804; deferred from quality-gate rollout"
+    "fa968aaa5384fa25": "Pre-existing clone in lib/src/wasm_store.c:1710-1720 and 1794-1804; deferred from quality-gate rollout",
+    "fe762aa4d0578868": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/loader/src/loader.rs:46-79 and crates/xtask/src/build_wasm.rs:55-88; consolidating would fork it from upstream sync; upstream keeps the loader wasi-sdk/binaryen installers private, so xtask carries its own copy"
   }
 }

@@ -1418,8 +1418,10 @@ impl Loader {
         output_path: &Path,
     ) -> LoaderResult<()> {
         validate_language_name(language_name)?;
+        let tool_lock = WASM_TOOL_LOCK.lock().expect("Wasm tool mutex poisoned");
         let clang_exe = Self::ensure_wasi_sdk_exists()?;
         let wasm_opt_exe = Self::ensure_binaryen_exists()?;
+        drop(tool_lock);
 
         // Compile to a temporary path, then atomically rename into place.
         // This ensures loaders never see a half-written .wasm file.
@@ -1543,9 +1545,8 @@ impl Loader {
     /// and returns the path to the `clang` executable.
     ///
     /// If `TREE_SITTER_WASI_SDK_PATH` is set, it will use that path to look for the clang
-    /// executable. Concurrent callers in one process are serialized.
-    pub fn ensure_wasi_sdk_exists() -> LoaderResult<PathBuf> {
-        let _tool_lock = WASM_TOOL_LOCK.lock().expect("Wasm tool mutex poisoned");
+    /// executable.
+    fn ensure_wasi_sdk_exists() -> LoaderResult<PathBuf> {
         let possible_executables = if cfg!(windows) {
             vec![
                 "clang.exe",
@@ -1588,9 +1589,8 @@ impl Loader {
     /// and returns the path to the `wasm-opt` executable.
     ///
     /// If `TREE_SITTER_BINARYEN_PATH` is set, it will use that path to look for the wasm-opt
-    /// executable. Concurrent callers in one process are serialized.
-    pub fn ensure_binaryen_exists() -> LoaderResult<PathBuf> {
-        let _tool_lock = WASM_TOOL_LOCK.lock().expect("Wasm tool mutex poisoned");
+    /// executable.
+    fn ensure_binaryen_exists() -> LoaderResult<PathBuf> {
         let possible_executables = if cfg!(windows) {
             vec![
                 "wasm-opt.exe",
