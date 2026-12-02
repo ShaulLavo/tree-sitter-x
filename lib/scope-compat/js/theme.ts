@@ -690,7 +690,7 @@ function prefixTreeCount(paths: readonly (readonly number[])[], scopes: readonly
   let count = 1;
   for (let i = 0; i < paths.length; i++) {
     const path = paths[i];
-    chargeSteps(budget, path.length);
+    chargeSteps(budget, 1 + path.length);
     let parent = 0;
     for (let j = 0; j < path.length; j++) {
       const name = validScopeName(scopes, path[j]);
@@ -751,9 +751,10 @@ export class ScopeTheme {
     const maxOutputBytes = explicitOutputBytes ?? DEFAULT_OUTPUT_BYTES;
     if (explicitOutputBytes !== undefined) {
       checkThemeOutputSize(prefixTreeCount(result.paths, result.scopes, budget), maxOutputBytes);
-    } else if (maxSteps === undefined) {
+    } else {
       checkThemeOutputSize(result.paths.length, maxOutputBytes);
     }
+    chargeSteps(budget, result.paths.length);
     const styled = maxSteps !== undefined
       ? this.resolveWithBudget(result, budget, maxOutputBytes)
       : this.resolveUncached(result, budget);

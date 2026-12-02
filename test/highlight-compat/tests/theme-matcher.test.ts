@@ -128,6 +128,33 @@ describe('cached JS TextMate theme matcher (ported theme_test controls)', () => 
     }
   });
 
+  it('bounds the path table even when every path is empty', () => {
+    const theme = ScopeTheme.compile({});
+    const fixture = {
+      sourceLength: 1,
+      window: { start: 0, end: 1 },
+      segments: Uint32Array.of(0, 1, 0),
+      paths: Array<readonly number[]>(32).fill([]),
+      scopes: [],
+    };
+    try {
+      expect(() => theme.resolve(fixture, { maxSteps: 1 })).toThrow(expect.objectContaining({
+        status: 2, detail: 116, value: 1,
+      }));
+      expect(theme.resolve(fixture, { maxSteps: 40 }).segments).toEqual(fixture.segments);
+      expect(() => theme.resolve(fixture, { maxSteps: 40, maxOutputBytes: 12 })).toThrow(expect.objectContaining({
+        status: 2, detail: 116, value: 40,
+      }));
+
+      const oversized = { ...fixture, paths: Array<readonly number[]>(699_051).fill([]) };
+      expect(() => theme.resolve(oversized, { maxSteps: 4_000_000 })).toThrow(expect.objectContaining({
+        status: 2, detail: 117, value: 8_388_608,
+      }));
+    } finally {
+      theme.dispose();
+    }
+  });
+
   it('charges specificity comparisons for candidates skipped after finding a match', () => {
     const trie = compileThemeRules(['meta.ax', 'meta.by'].map((atom, rule) => ({
       tail: 'variable',
