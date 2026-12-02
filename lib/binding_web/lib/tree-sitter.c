@@ -1303,6 +1303,33 @@ static void exec_query_cursor(
   );
 }
 
+static const int SIZE_OF_CAPTURE_RANGE = 6;
+
+// Writes one capture of a match packet: the capture index, then either the
+// marshalled node or, for capture ranges, the node id, UTF-16 start and end
+// indices and start point.
+static void marshal_match_capture(
+  const void **out,
+  const TSQueryCapture *capture,
+  bool capture_ranges
+) {
+  out[0] = (const void *)capture->index;
+  if (!capture_ranges) {
+    marshal_node(out + 1, capture->node);
+    return;
+  }
+
+  TSNode captured = capture->node;
+  TSPoint start_point = ts_node_start_point(captured);
+  out[1] = captured.id;
+  out[2] = (const void *)byte_to_code_unit(ts_node_start_byte(captured));
+  out[3] = (const void *)byte_to_code_unit(ts_node_end_byte(captured));
+  out[4] = (const void *)start_point.row;
+  out[5] = (const void *)byte_to_code_unit(start_point.column);
+}
+
+// Runs the query and returns one packet per match. A nonzero
+// TRANSFER_BUFFER[SIZE_OF_NODE + 1] selects capture ranges instead of nodes.
 void ts_query_matches_wasm(
   const TSQuery *self,
   const TSTree *tree,
@@ -1321,6 +1348,9 @@ void ts_query_matches_wasm(
   uint32_t match_limit,
   uint32_t max_start_depth
 ) {
+  bool capture_ranges = TRANSFER_BUFFER[SIZE_OF_NODE + 1] != NULL;
+  uint32_t capture_size = capture_ranges ? SIZE_OF_CAPTURE_RANGE : SIZE_OF_CAPTURE;
+
   exec_query_cursor(
     self, tree,
     start_row, start_column, end_row, end_column, start_index, end_index,
@@ -1335,71 +1365,12 @@ void ts_query_matches_wasm(
   TSQueryMatch match;
   while (ts_query_cursor_next_match(scratch_query_cursor, &match)) {
     match_count++;
-    array_grow_by(&result, 2 + (SIZE_OF_CAPTURE * match.capture_count));
+    array_grow_by(&result, 2 + (capture_size * match.capture_count));
     result.contents[index++] = (const void *)(uint32_t)match.pattern_index;
     result.contents[index++] = (const void *)(uint32_t)match.capture_count;
     for (unsigned i = 0; i < match.capture_count; i++) {
-      const TSQueryCapture *capture = &match.captures[i];
-      result.contents[index++] = (const void *)capture->index;
-      marshal_node(result.contents + index, capture->node);
-      index += SIZE_OF_NODE;
-    }
-  }
-
-  bool did_exceed_match_limit =
-    ts_query_cursor_did_exceed_match_limit(scratch_query_cursor);
-  TRANSFER_BUFFER[0] = (const void *)(match_count);
-  TRANSFER_BUFFER[1] = (const void *)result.contents;
-  TRANSFER_BUFFER[2] = (const void *)(did_exceed_match_limit);
-}
-
-static const int SIZE_OF_CAPTURE_RANGE = 6;
-
-void ts_query_capture_ranges_wasm(
-  const TSQuery *self,
-  const TSTree *tree,
-  uint32_t start_row,
-  uint32_t start_column,
-  uint32_t end_row,
-  uint32_t end_column,
-  uint32_t start_index,
-  uint32_t end_index,
-  uint32_t start_containing_row,
-  uint32_t start_containing_column,
-  uint32_t end_containing_row,
-  uint32_t end_containing_column,
-  uint32_t start_containing_index,
-  uint32_t end_containing_index,
-  uint32_t match_limit,
-  uint32_t max_start_depth
-) {
-  exec_query_cursor(
-    self, tree,
-    start_row, start_column, end_row, end_column, start_index, end_index,
-    start_containing_row, start_containing_column, end_containing_row, end_containing_column,
-    start_containing_index, end_containing_index, match_limit, max_start_depth
-  );
-
-  uint32_t index = 0;
-  uint32_t match_count = 0;
-  Array(const void *) result = array_new();
-
-  TSQueryMatch match;
-  while (ts_query_cursor_next_match(scratch_query_cursor, &match)) {
-    match_count++;
-    array_grow_by(&result, 2 + (SIZE_OF_CAPTURE_RANGE * match.capture_count));
-    result.contents[index++] = (const void *)(uint32_t)match.pattern_index;
-    result.contents[index++] = (const void *)(uint32_t)match.capture_count;
-    for (unsigned i = 0; i < match.capture_count; i++) {
-      const TSQueryCapture *capture = &match.captures[i];
-      TSNode captured = capture->node;
-      TSPoint start_point = ts_node_start_point(captured);
-      result.contents[index++] = (const void *)capture->index;
-      result.contents[index++] = captured.id;
-      result.contents[index++] = (const void *)byte_to_code_unit(ts_node_start_byte(captured));
-      result.contents[index++] = (const void *)byte_to_code_unit(ts_node_end_byte(captured));
-      result.contents[index++] = (const void *)start_point.row;
-      result.contents[index++] = (const void *)byte_to_code_unit(start_point.column);
+      marshal_match_capture(result.contents + index, &match.captures[i], capture_ranges);
+      index += capture_size;
     }
   }
 
