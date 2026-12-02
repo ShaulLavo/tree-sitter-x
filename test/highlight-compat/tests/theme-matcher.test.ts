@@ -161,6 +161,39 @@ describe('cached JS TextMate theme matcher (ported theme_test controls)', () => 
         paths: [[], [0]],
         scopes: ['bad\nscope'],
       })).toThrow(ScopeCompatError);
+
+      // Output-bytes budget counts deduplicated prefix-tree nodes (matching NativeTheme/old Wasm).
+      // Deep unshared path [[0, 1, 2]] has 4 prefix nodes ([], [0], [0,1], [0,1,2]) -> 48 bytes.
+      const deepUnshared = {
+        sourceLength: 5,
+        window: { start: 0, end: 5 },
+        segments: Uint32Array.from([0, 5, 0]),
+        paths: [[0, 1, 2]],
+        scopes,
+      };
+      expect(() => theme.resolve(deepUnshared, { maxOutputBytes: 47 })).toThrow(ScopeCompatError);
+      expect(theme.resolve(deepUnshared, { maxOutputBytes: 48 }).segments).toEqual(Uint32Array.from([0, 5, 0]));
+
+      // Duplicate paths [[0], [0], [0], [0]] collapse to 2 prefix nodes ([], [0]) -> 24 bytes.
+      const duplicated = {
+        sourceLength: 5,
+        window: { start: 0, end: 5 },
+        segments: Uint32Array.from([0, 5, 3]),
+        paths: [[0], [0], [0], [0]],
+        scopes,
+      };
+      expect(() => theme.resolve(duplicated, { maxOutputBytes: 23 })).toThrow(ScopeCompatError);
+      expect(theme.resolve(duplicated, { maxOutputBytes: 24 }).segments).toEqual(Uint32Array.from([0, 5, 0]));
+
+      // Empty paths pass with zero output/step budgets.
+      const empty = {
+        sourceLength: 0,
+        window: { start: 0, end: 0 },
+        segments: new Uint32Array(0),
+        paths: [],
+        scopes: [],
+      };
+      expect(theme.resolve(empty, { maxSteps: 0, maxOutputBytes: 0 }).segments).toEqual(new Uint32Array(0));
     } finally {
       theme.dispose();
     }

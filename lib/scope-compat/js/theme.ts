@@ -679,6 +679,27 @@ function coalesceSegments(src: Uint32Array, pathToStyle: Uint32Array): Uint32Arr
   return write === out.length ? out : out.subarray(0, write).slice();
 }
 
+function prefixTreeCount(paths: readonly (readonly number[])[], scopes: readonly string[]): number {
+  if (paths.length === 0) return 0;
+  const prefixes = new Map<string, number>();
+  let count = 1;
+  for (let i = 0; i < paths.length; i++) {
+    const path = paths[i];
+    let parent = 0;
+    for (let j = 0; j < path.length; j++) {
+      const name = validScopeName(scopes, path[j]);
+      const key = `${parent}\0${name}`;
+      let id = prefixes.get(key);
+      if (id === undefined) {
+        id = count++;
+        prefixes.set(key, id);
+      }
+      parent = id;
+    }
+  }
+  return count;
+}
+
 export class ScopeTheme {
   readonly #trie: CompiledThemeTrie;
   readonly defaultForegroundRgba: number;
@@ -719,7 +740,8 @@ export class ScopeTheme {
       if (cached) return cached;
     }
     const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
-    if (result.paths.length > Math.floor(maxOutputBytes / 12)) {
+    const prefixCount = options ? prefixTreeCount(result.paths, result.scopes) : result.paths.length;
+    if (prefixCount > Math.floor(maxOutputBytes / 12)) {
       throw new ScopeCompatError(
         `Theme output limit exceeded (${maxOutputBytes})`,
         2,
@@ -730,7 +752,9 @@ export class ScopeTheme {
     const budget: StepBudget | undefined = options?.maxSteps !== undefined
       ? { steps: 0, limit: options.maxSteps, detail: 116 }
       : undefined;
-    const styled = this.resolveUncached(result, budget);
+    const styled = budget
+      ? this.resolveWithBudget(result, budget)
+      : this.resolveUncached(result);
     if (useCache) this.#resultCache.set(result, styled);
     return styled;
   }
@@ -740,18 +764,17 @@ export class ScopeTheme {
     name: string,
     nameStack: readonly string[],
     depth: number,
-    budget: StepBudget | undefined,
   ): PathCacheNode {
-    const cached = budget ? undefined : parent.children?.get(name);
+    const cached = parent.children?.get(name);
     if (cached) return cached;
-    const matched = matchThemeStepWithBudget(this.#trie, name, nameStack, depth, budget);
+    const matched = matchThemeStepWithBudget(this.#trie, name, nameStack, depth, undefined);
     const next: PathCacheNode = {
       foreground: matched.present & 1 ? matched.foreground : parent.foreground,
       background: matched.present & 2 ? matched.background : parent.background,
       fontMask: matched.present & 4 ? matched.fontMask : parent.fontMask,
       children: null,
     };
-    if (budget || this.#cacheSize >= MAX_PATH_CACHE_NODES) return next;
+    if (this.#cacheSize >= MAX_PATH_CACHE_NODES) return next;
     parent.children ??= new Map();
     parent.children.set(name, next);
     this.#cacheSize++;
@@ -762,19 +785,80 @@ export class ScopeTheme {
     path: readonly number[],
     scopes: readonly string[],
     nameStack: string[],
-    budget: StepBudget | undefined,
   ): PathCacheNode {
-    chargeSteps(budget, 1);
     let cache = this.#cacheRoot;
     for (let j = 0; j < path.length; j++) {
       const name = validScopeName(scopes, path[j]);
       nameStack[j] = name;
-      cache = this.resolvePathStep(cache, name, nameStack, j, budget);
+      cache = this.resolvePathStep(cache, name, nameStack, j);
     }
     return cache;
   }
 
-  private resolveUncached(result: ScopeResult, budget: StepBudget | undefined): StyledResult {
+  private resolveWithBudget(result: ScopeResult, budget: StepBudget): StyledResult {
+    const { paths, scopes } = result;
+    if (paths.length === 0) {
+      return Object.freeze({
+        sourceLength: result.sourceLength,
+        window: result.window,
+        segments: new Uint32Array(0),
+        foregroundRgba: new Uint32Array(0),
+        backgroundRgba: new Uint32Array(0),
+        fontMask: new Uint8Array(0),
+        defaultForegroundRgba: this.defaultForegroundRgba,
+        defaultBackgroundRgba: this.defaultBackgroundRgba,
+      });
+    }
+    const localRoot: PathCacheNode = {
+      foreground: this.#trie.defaults.foreground,
+      background: this.#trie.defaults.background,
+      fontMask: this.#trie.defaults.fontMask,
+      children: null,
+    };
+    chargeSteps(budget, 1);
+    const styleKeyToId = new Map<string, number>();
+    const styleFg: number[] = [];
+    const styleBg: number[] = [];
+    const styleFont: number[] = [];
+    const pathToStyle = new Uint32Array(paths.length);
+    const nameStack: string[] = [];
+    for (let i = 0; i < paths.length; i++) {
+      const style = this.resolveBudgetedPath(localRoot, paths[i], scopes, nameStack, budget);
+      pathToStyle[i] = internStyleId(styleKeyToId, styleFg, styleBg, styleFont, style);
+    }
+    return this.freezeStyledResult(result, pathToStyle, styleFg, styleBg, styleFont);
+  }
+
+  private resolveBudgetedPath(
+    root: PathCacheNode,
+    path: readonly number[],
+    scopes: readonly string[],
+    nameStack: string[],
+    budget: StepBudget,
+  ): PathCacheNode {
+    let node = root;
+    for (let j = 0; j < path.length; j++) {
+      const name = validScopeName(scopes, path[j]);
+      nameStack[j] = name;
+      let next = node.children?.get(name);
+      if (!next) {
+        chargeSteps(budget, 1);
+        const matched = matchThemeStepWithBudget(this.#trie, name, nameStack, j, budget);
+        next = {
+          foreground: matched.present & 1 ? matched.foreground : node.foreground,
+          background: matched.present & 2 ? matched.background : node.background,
+          fontMask: matched.present & 4 ? matched.fontMask : node.fontMask,
+          children: null,
+        };
+        node.children ??= new Map();
+        node.children.set(name, next);
+      }
+      node = next;
+    }
+    return node;
+  }
+
+  private resolveUncached(result: ScopeResult): StyledResult {
     const { paths, scopes } = result;
     const styleKeyToId = new Map<string, number>();
     const styleFg: number[] = [];
@@ -783,18 +867,19 @@ export class ScopeTheme {
     const pathToStyle = new Uint32Array(paths.length);
     const nameStack: string[] = [];
     for (let i = 0; i < paths.length; i++) {
-      const style = this.resolvePath(paths[i], scopes, nameStack, budget);
-      const key = `${style.foreground}:${style.background}:${style.fontMask}`;
-      let styleId = styleKeyToId.get(key);
-      if (styleId === undefined) {
-        styleId = styleFg.length;
-        styleKeyToId.set(key, styleId);
-        styleFg.push(style.foreground);
-        styleBg.push(style.background);
-        styleFont.push(style.fontMask);
-      }
-      pathToStyle[i] = styleId;
+      const style = this.resolvePath(paths[i], scopes, nameStack);
+      pathToStyle[i] = internStyleId(styleKeyToId, styleFg, styleBg, styleFont, style);
     }
+    return this.freezeStyledResult(result, pathToStyle, styleFg, styleBg, styleFont);
+  }
+
+  private freezeStyledResult(
+    result: ScopeResult,
+    pathToStyle: Uint32Array,
+    styleFg: readonly number[],
+    styleBg: readonly number[],
+    styleFont: readonly number[],
+  ): StyledResult {
     return Object.freeze({
       sourceLength: result.sourceLength,
       window: result.window,
@@ -818,4 +903,22 @@ export class ScopeTheme {
     };
     this.#cacheSize = 0;
   }
+}
+
+function internStyleId(
+  styleKeyToId: Map<string, number>,
+  styleFg: number[],
+  styleBg: number[],
+  styleFont: number[],
+  style: ThemeEffectiveStyle,
+): number {
+  const key = `${style.foreground}:${style.background}:${style.fontMask}`;
+  const existing = styleKeyToId.get(key);
+  if (existing !== undefined) return existing;
+  const styleId = styleFg.length;
+  styleKeyToId.set(key, styleId);
+  styleFg.push(style.foreground);
+  styleBg.push(style.background);
+  styleFont.push(style.fontMask);
+  return styleId;
 }
