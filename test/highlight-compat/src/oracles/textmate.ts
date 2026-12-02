@@ -25,7 +25,7 @@ export interface TextmateGrammar {
   tokenizeLine2(line: string, state: TextmateState | null): LineResult<Uint32Array>
 }
 
-export interface RawThemeSetting {
+interface RawThemeSetting {
   readonly scope?: string | readonly string[]
   readonly settings: { readonly foreground?: string; readonly background?: string; readonly fontStyle?: string }
 }

@@ -11,7 +11,7 @@ while IFS= read -r -d '' path; do
       ;;
     test/highlight-compat/*|.github/workflows/highlight-compat.yml)
       ;;
-    docs/src/assets/js/playground.js)
+    docs/src/assets/js/*)
       native=true
       ;;
     docs/*|README.md|CONTRIBUTING.md|CHANGELOG.md|LICENSE|FUNDING.json|.github/FUNDING.yml|.github/ISSUE_TEMPLATE/*|.github/pull_request_template.md)

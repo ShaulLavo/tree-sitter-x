@@ -7,7 +7,7 @@ import type { HighlighterGeneric, ThemedToken } from 'shiki/core'
 import { createScopedLineTokenizer } from './scopedTokens.ts'
 import type { BinaryObserver } from '../metadata.ts'
 
-export interface TextEdit {
+interface TextEdit {
   from: number
   to: number
   text: string
@@ -18,7 +18,7 @@ export interface TokenLineSnapshot {
   tokens: readonly ThemedToken[]
 }
 
-export interface TokenPatch {
+interface TokenPatch {
   fromLine: number
   toLine: number
   lines: readonly TokenLineSnapshot[]
@@ -28,12 +28,12 @@ export interface TokenPatch {
   newEndOffset: number
 }
 
-export interface IncrementalTokenizerSnapshot {
+interface IncrementalTokenizerSnapshot {
   code: string
   lines: readonly TokenLineSnapshot[]
 }
 
-export interface LineTokens {
+interface LineTokens {
   tokens: readonly ThemedToken[]
   state: unknown
   /** The line exceeded the tokenization limit and is one plain token. */
@@ -64,7 +64,7 @@ export interface CreateIncrementalTokenizerResult<
   highlighter: Highlighter
 }
 
-export interface IncrementalTokenizer {
+interface IncrementalTokenizer {
   applyEdit(edit: TextEdit): TokenPatch
   applyEdits(edits: readonly TextEdit[]): readonly TokenPatch[]
   update(code: string): TokenPatch
@@ -124,7 +124,7 @@ function tokenLinesEqual(left: readonly ThemedToken[], right: readonly ThemedTok
   return true
 }
 
-export class IncrementalShikiTokenizer implements IncrementalTokenizer {
+class IncrementalShikiTokenizer implements IncrementalTokenizer {
   private code: string
   private lines: LineState[]
   private untokenized = 0

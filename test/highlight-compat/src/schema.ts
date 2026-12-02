@@ -4,7 +4,7 @@ export type IncompleteStatus = Exclude<ResultStatus, 'complete'>
 export type ReferenceBase = 'product' | 'raw' | 'shiki-api' | 'vscode'
 /** A reference base, optionally narrowed by a variant: `product`, `product:warm`, `raw:shiki-fork`. */
 export type ReferenceProfileId = ReferenceBase | `${ReferenceBase}:${string}`
-export type CandidateProfileId = 'native' | `baseline:${string}`
+type CandidateProfileId = 'native' | `baseline:${string}`
 export type ProfileId = ReferenceProfileId | CandidateProfileId
 
 export const REFERENCE_BASES: readonly ReferenceBase[] = ['product', 'raw', 'shiki-api', 'vscode']
@@ -84,13 +84,3 @@ export interface IncompleteResult extends ResultCommon {
 }
 
 export type DocumentResult = CompleteResult | IncompleteResult
-
-/** Work measurements for one result. Never part of golden equality. */
-export interface ResultTiming {
-  readonly profileId: ProfileId
-  readonly languageId: string
-  readonly fixtureId: string
-  readonly sourceSha256: string
-  readonly documentRevision: number
-  readonly elapsedMs: number
-}

@@ -83,6 +83,7 @@ class NativeCIPathsTest(unittest.TestCase):
             ".github/workflows/wasm_stdlib.yml",
             ".github/workflows/package.yml",
             "docs/src/assets/js/playground.js",
+            "docs/src/assets/js/helper.js",
             "docs/book.toml",
             "docs/new-config.toml",
             "future-build-input",

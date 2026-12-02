@@ -33,11 +33,12 @@ const FONT_BITS: ReadonlyMap<string, number> = new Map([
   ['none', 0],
 ]);
 
-export interface ThemeContextEdge {
+interface ThemeContextEdge {
   readonly atom: string;
   readonly immediate: boolean;
 }
 
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export interface ThemeRuleInput {
   readonly tail: string | null;
   readonly contexts: readonly ThemeContextEdge[];
@@ -49,7 +50,7 @@ export interface ThemeRuleInput {
   readonly fontMask: number;
 }
 
-export interface ThemeMatchRecord {
+interface ThemeMatchRecord {
   readonly present: number;
   readonly foreground: number;
   readonly background: number;
@@ -58,7 +59,7 @@ export interface ThemeMatchRecord {
   readonly alternative: number;
 }
 
-export interface ThemeEffectiveStyle {
+interface ThemeEffectiveStyle {
   readonly foreground: number;
   readonly background: number;
   readonly fontMask: number;
@@ -424,6 +425,7 @@ function insertTailRule(root: TrieNode, rule: CompiledRule, counters: CompileCou
   insertContextCandidate(node, rule, depth, counters);
 }
 
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export function compileThemeRules(
   inputRules: readonly ThemeRuleInput[],
   options?: CompileThemeOptions,
@@ -485,6 +487,7 @@ function findMatchingNode(root: TrieNode, scopeName: string, budget: StepBudget)
   return node;
 }
 
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export function matchThemeStep(
   trie: CompiledThemeTrie,
   scopeName: string,
@@ -528,6 +531,7 @@ function checkThemeOutputSize(nodes: number, maxOutputBytes: number): void {
   }
 }
 
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export function resolveThemePathTree(
   trie: CompiledThemeTrie,
   parents: readonly number[],

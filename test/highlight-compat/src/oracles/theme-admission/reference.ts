@@ -16,7 +16,7 @@ import { object } from './load.ts'
 import { admissionInputs, encodeSuite, identity, sha256, transportControls } from './inputs.ts'
 import { ADMISSION_SCHEMA, PROJECTION, type AdmissionInput, type AdmissionSuite, type Attempt, type Json, type ObjectValue, type Observation, type TargetObservation } from './schema.ts'
 
-export function json(value: unknown): Json {
+function json(value: unknown): Json {
   const serialized = JSON.stringify(value)
   assert(serialized !== undefined, 'target result must be JSON serializable')
   const result: unknown = JSON.parse(serialized)

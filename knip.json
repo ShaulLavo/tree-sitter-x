@@ -1,5 +1,6 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
+  "tags": ["-testonly"],
   "workspaces": {
     ".": {
       "entry": [
@@ -9,7 +10,7 @@
         ".github/scripts/wasm_stdlib.js"
       ],
       "project": [
-        "scripts/**/*.{ts,mjs,js}",
+        "scripts/**/*.{ts,mts,mjs,js}",
         "docs/src/assets/js/**/*.js",
         "crates/generate/src/**/*.js",
         "lib/binding_rust/**/*.js",
@@ -31,8 +32,7 @@
     },
     "lib/scope-compat": {
       "entry": [
-        "js/index.ts",
-        "js/theme.ts"
+        "js/index.ts"
       ],
       "project": [
         "js/**/*.ts"
@@ -44,28 +44,22 @@
         "src/cli/*.ts",
         "scripts/*.ts",
         "tests/*.test.ts",
-        "src/oracles/conformance.ts",
-        "src/oracles/metadata.ts",
-        "src/oracles/pins.ts",
-        "src/oracles/product/tokenizer.ts",
-        "src/oracles/textmate.ts",
-        "src/oracles/theme-admission/inputs.ts",
-        "src/oracles/theme-admission/reference.ts",
-        "src/schema.ts"
+        "manifest/extract-product-profile.mjs",
+        "manifest/*.test.mjs",
+        "manifest/*.platform.test.mjs"
       ],
       "project": [
         "src/**/*.ts",
         "scripts/**/*.ts",
-        "tests/**/*.ts"
+        "tests/**/*.ts",
+        "manifest/**/*.{js,mjs,ts}"
       ],
-      "ignoreDependencies": ["@shikijs/core"],
       "ignoreBinaries": ["mkfifo"]
     },
     "crates/cli/eslint": {
       "project": [
         "*.js"
-      ],
-      "ignoreDependencies": ["globals"]
+      ]
     },
     "crates/cli/npm": {
       "entry": [

@@ -15,7 +15,7 @@ on:
       - 'lib/**'
       - 'test/**'
       - '**.toml'
-      - 'docs/src/assets/js/playground.js'
+      - 'docs/src/assets/js/**'
       - '.editorconfig'
       - '.envrc'
       - '.gitattributes'
@@ -125,7 +125,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Set up stable Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2
@@ -170,7 +170,7 @@ jobs:
 
       - name: Check unused code and copy-paste duplication
         env:
-          JSCPD_BASE_REF: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'HEAD^1' || '' }}
+          JSCPD_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD^1') }}
         run: |
           npm ci
           npm --prefix test/highlight-compat ci

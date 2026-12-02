@@ -39,7 +39,7 @@ export interface CaseRef {
 
 export const caseLabel = (ref: CaseRef, conformance: ConformanceCase): string => `${ref.suite}#${ref.index} ${conformance.desc}`
 
-export function loadSuite(suite: SuiteId): ConformanceCase[] {
+function loadSuite(suite: SuiteId): ConformanceCase[] {
   return JSON.parse(readFileSync(join(VENDOR_ROOT, SUITES[suite].path), 'utf8')) as ConformanceCase[]
 }
 

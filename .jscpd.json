@@ -1,6 +1,6 @@
 {
-  "path": ["crates", "lib", "test", "scripts", "docs/src/assets/js", ".github/scripts"],
-  "format": ["typescript", "tsx", "javascript", "rust", "c", "c-header"],
+  "path": ["."],
+  "format": ["typescript", "tsx", "javascript", "jsx", "rust", "c", "c-header"],
   "minLines": 10,
   "minTokens": 100,
   "mode": "mild",

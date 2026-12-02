@@ -1,19 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const fingerprintPattern = /^[0-9a-f]{16}$/
 const baselineFile = '.jscpd-baseline.json'
-const nativeArguments = [
-  '--config',
-  '.jscpd.json',
-  '--baseline',
-  baselineFile,
-  '--fail-on-new-clones',
-  '0',
-  '--fail-on-empty',
-]
 
 type JsonObject = { readonly [key: string]: unknown }
 
@@ -86,37 +77,52 @@ function compareAllowances(
   }
 }
 
-function compareExactAllowances(
+function compareObservedAgainstBaseline(
   committed: Readonly<Record<string, number>>,
   actual: Readonly<Record<string, number>>,
 ): void {
-  for (const [fingerprint, count] of Object.entries(committed)) {
-    const actualCount = actual[fingerprint] ?? 0
-    if (actualCount < count) {
-      throw new Error(
-        `duplicate baseline has stale allowance ${fingerprint}: ${count} committed vs ${actualCount} observed; shrink ${baselineFile}`,
-      )
-    }
-  }
+  const issues: string[] = []
   for (const [fingerprint, count] of Object.entries(actual)) {
     const committedCount = committed[fingerprint] ?? 0
     if (count > committedCount) {
-      throw new Error(
-        `duplicate scan found unbaselined clone ${fingerprint}: ${count} observed vs ${committedCount} committed`,
+      issues.push(
+        `unbaselined clone ${fingerprint}: ${count} observed vs ${committedCount} committed`,
       )
     }
   }
+  for (const [fingerprint, count] of Object.entries(committed)) {
+    const actualCount = actual[fingerprint] ?? 0
+    if (actualCount < count) {
+      issues.push(
+        `stale allowance ${fingerprint}: ${count} committed vs ${actualCount} observed; shrink ${baselineFile}`,
+      )
+    }
+  }
+  if (issues.length > 0) {
+    throw new Error(`duplicate check failed:\n- ${issues.join('\n- ')}`)
+  }
 }
 
-function resolveBaseRef(cwd: string): string | undefined {
-  if (process.env.JSCPD_BASE_REF) return process.env.JSCPD_BASE_REF
-  if (process.env.GITHUB_ACTIONS === 'true') return undefined
+function git(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim()
+}
+
+function resolveBaseCommit(cwd: string): string | undefined {
+  if (process.env.JSCPD_BASE_REF !== undefined) {
+    if (process.env.JSCPD_BASE_REF.length === 0) {
+      throw new Error('JSCPD_BASE_REF is set but empty')
+    }
+    return git(cwd, ['rev-parse', '--verify', `${process.env.JSCPD_BASE_REF}^{commit}`])
+  }
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    throw new Error('Missing JSCPD_BASE_REF in GitHub Actions')
+  }
   try {
-    return execFileSync('git', ['merge-base', 'HEAD', 'origin/master'], {
-      cwd,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim()
+    return git(cwd, ['merge-base', 'HEAD', 'origin/master'])
   } catch {
     return undefined
   }
@@ -124,43 +130,47 @@ function resolveBaseRef(cwd: string): string | undefined {
 
 function readComparisonBaseline(
   cwd: string,
-  baseRef: string,
+  baseCommit: string,
 ): Readonly<Record<string, number>> | undefined {
-  const present = execFileSync('git', ['ls-tree', '--name-only', baseRef, '--', baselineFile], {
-    cwd,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim()
-  if (!present) return undefined
-  const source = execFileSync('git', ['show', `${baseRef}:${baselineFile}`], {
+  const present = git(cwd, ['ls-tree', '--name-only', baseCommit, '--', baselineFile])
+  if (!present) {
+    console.error(`No ${baselineFile} at ${baseCommit}; validating initial baseline.`)
+    return undefined
+  }
+  const source = execFileSync('git', ['show', `${baseCommit}:${baselineFile}`], {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  return parseVersionAndFingerprints(JSON.parse(source), `comparison baseline at ${baseRef}`)
+  return parseVersionAndFingerprints(JSON.parse(source), `comparison baseline at ${baseCommit}`)
 }
 
-function runJscpd(cwd: string, args: readonly string[], stdio: 'inherit' | 'pipe'): number {
-  const result = spawnSync('jscpd', args, {
-    cwd,
-    env: process.env,
-    stdio,
-  })
-  if (result.error) throw result.error
-  if (result.signal) throw new Error(`jscpd terminated by ${result.signal}`)
-  return result.status ?? 1
-}
-
-function measureCurrentFingerprints(cwd: string): Record<string, number> {
+function scanCurrentFingerprints(cwd: string): Record<string, number> {
   const scratch = mkdtempSync(join(tmpdir(), 'jscpd-fresh-'))
   const freshPath = join(scratch, 'baseline.json')
+  copyFileSync(join(cwd, baselineFile), freshPath)
   try {
-    const status = runJscpd(
-      cwd,
-      ['--config', '.jscpd.json', '--baseline', freshPath, '--update-baseline', '--fail-on-empty', '--silent'],
-      'pipe',
+    const result = spawnSync(
+      'jscpd',
+      [
+        '--config',
+        '.jscpd.json',
+        '--baseline',
+        freshPath,
+        '--update-baseline',
+        '--fail-on-empty',
+      ],
+      {
+        cwd,
+        env: process.env,
+        stdio: 'inherit',
+      },
     )
-    if (status !== 0) throw new Error(`jscpd fresh baseline scan failed with status ${status}`)
+    if (result.error) throw result.error
+    if (result.signal) throw new Error(`jscpd terminated by ${result.signal}`)
+    if ((result.status ?? 1) !== 0) {
+      throw new Error(`jscpd scan failed with status ${result.status ?? 1}`)
+    }
     return parseVersionAndFingerprints(
       JSON.parse(readFileSync(freshPath, 'utf8')),
       'fresh jscpd baseline',
@@ -173,17 +183,13 @@ function measureCurrentFingerprints(cwd: string): Record<string, number> {
 function main(): void {
   const cwd = process.cwd()
   const current = parseBaseline(JSON.parse(readFileSync(join(cwd, baselineFile), 'utf8')))
-  const baseRef = resolveBaseRef(cwd)
-  if (baseRef) {
-    const previous = readComparisonBaseline(cwd, baseRef)
+  const baseCommit = resolveBaseCommit(cwd)
+  if (baseCommit) {
+    const previous = readComparisonBaseline(cwd, baseCommit)
     if (previous) compareAllowances(current, previous)
   }
-  const status = runJscpd(cwd, nativeArguments, 'inherit')
-  if (status !== 0) {
-    process.exitCode = status
-    return
-  }
-  compareExactAllowances(current, measureCurrentFingerprints(cwd))
+  const actual = scanCurrentFingerprints(cwd)
+  compareObservedAgainstBaseline(current, actual)
 }
 
 try {
