@@ -14,13 +14,11 @@ use notify::{
 };
 use notify_debouncer_full::new_debouncer;
 use sha2::{Digest as _, Sha256};
-use tree_sitter_loader::{IoError, LoaderError, WasmToolError};
+use tree_sitter_loader::{IoError, Loader, LoaderError};
 
 use crate::{BuildWasm, bail_on_err, watch_wasm};
 
-const WASI_SDK_VERSION: &str = include_str!("../../loader/wasi-sdk-version").trim_ascii();
 const WASI_LIBC_REVISION: &str = "161b3195fc2558d2b1ba3eb9ffae3b2b47407623";
-const BINARYEN_VERSION: &str = include_str!("../../loader/binaryen-version").trim_ascii();
 
 const WASI_LIBC_FILES: &[&str] = &[
     "ctype/alpha.h",
@@ -54,48 +52,15 @@ const WASI_LIBC_FILES: &[&str] = &[
     "string/wcslen.c",
 ];
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-macos");
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-macos");
-#[cfg(all(
-    target_os = "macos",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-windows");
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-windows");
-#[cfg(all(
-    target_os = "windows",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-linux");
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-linux");
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
 /// Builds `lib/binding_web/lib/web-tree-sitter.wasm` with the WASI SDK: the runtime, the binding
 /// glue and the libc grammars and extensions may import. `src/wasi-module.ts` instantiates it and
 /// links language modules into its memory and function table; there is no Emscripten runtime.
 pub fn run_wasm(args: &BuildWasm) -> Result<()> {
-    let clang = ensure_wasi_sdk_exists()?;
+    let clang = Loader::ensure_wasi_sdk_exists()?;
     let wasm_opt = if args.debug {
         None
     } else {
-        Some(ensure_binaryen_exists()?)
+        Some(Loader::ensure_binaryen_exists()?)
     };
     let build = || build_wasm(&clang, wasm_opt.as_deref(), args);
     if args.watch {
@@ -321,7 +286,7 @@ pub fn run_scope_compat(native_test: bool) -> Result<()> {
         );
     }
     fs::write("lib/scope-compat/build/allowed-imports.txt", imports)?;
-    let clang = ensure_wasi_sdk_exists()?;
+    let clang = Loader::ensure_wasi_sdk_exists()?;
     let output = "lib/scope-compat/build/scope-compat.wasm";
     let result = (|| {
         bail_on_err(
@@ -456,235 +421,6 @@ fn build_wasm(clang: &Path, wasm_opt: Option<&Path>, args: &BuildWasm) -> Result
     Ok(())
 }
 
-/// This ensures that wasi-sdk is available, downloading and extracting it if necessary,
-/// and returns the path to the `clang` executable.
-///
-/// If `TREE_SITTER_WASI_SDK_PATH` is set, it will use that path to look for the clang executable.
-///
-/// Note that this is just a minimally modified version of
-/// `tree_sitter_loader::ensure_wasi_sdk_exists`. In the loader, this functionality is implemented
-/// as a private method of `Loader`. Rather than add this to the public API, we just
-/// re-implement it. Any fixes and/or modifications made to the loader's copy should be reflected
-/// here.
-pub fn ensure_wasi_sdk_exists() -> Result<PathBuf> {
-    let possible_executables = if cfg!(windows) {
-        vec![
-            "clang.exe",
-            "wasm32-unknown-wasi-clang.exe",
-            "wasm32-wasi-clang.exe",
-        ]
-    } else {
-        vec!["clang", "wasm32-unknown-wasi-clang", "wasm32-wasi-clang"]
-    };
-
-    if let Some(path) = get_existing_tool(
-        "clang",
-        "wasi-sdk",
-        WASI_SDK_VERSION,
-        &possible_executables,
-        "TREE_SITTER_WASI_SDK_PATH",
-    )? {
-        return Ok(path);
-    }
-
-    let arch_os = ARCH_OS?;
-    let sdk_filename = format!("wasi-sdk-{WASI_SDK_VERSION}-{arch_os}.tar.gz");
-    let wasi_sdk_major_version = WASI_SDK_VERSION
-        .trim_end_matches(char::is_numeric) // trim minor version...
-        .trim_end_matches('.'); // ...and '.' separator
-    let sdk_url = format!(
-        "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-{wasi_sdk_major_version}/{sdk_filename}",
-    );
-    download_tool(
-        "clang",
-        "wasi-sdk",
-        WASI_SDK_VERSION,
-        &sdk_filename,
-        &sdk_url,
-        &possible_executables,
-    )
-}
-
-/// This ensures that binaryen is available, downloading and extracting it if necessary,
-/// and returns the path to the `wasm-opt` executable.
-///
-/// If `TREE_SITTER_BINARYEN_PATH` is set, it will use that path to look for the wasm-opt
-/// executable.
-///
-/// Note that this is just a minimally modified version of
-/// `tree_sitter_loader::ensure_binaryen_exists`. In the loader, this functionality is implemented
-/// as a private method of `Loader`. Rather than add this to the public API, we just
-/// re-implement it. Any fixes and/or modifications made to the loader's copy should be reflected
-/// here.
-pub fn ensure_binaryen_exists() -> Result<PathBuf> {
-    let possible_executables = if cfg!(windows) {
-        vec![
-            "wasm-opt.exe",
-            "wasm32-unknown-wasm-opt.exe",
-            "wasm32-wasm-opt.exe",
-        ]
-    } else {
-        vec!["wasm-opt", "wasm32-unknown-wasm-opt", "wasm32-wasm-opt"]
-    };
-    if let Some(path) = get_existing_tool(
-        "wasm-opt",
-        "binaryen",
-        BINARYEN_VERSION,
-        &possible_executables,
-        "TREE_SITTER_BINARYEN_PATH",
-    )? {
-        return Ok(path);
-    }
-
-    let arch_os = ARCH_OS?.replace("arm64-linux", "aarch64-linux");
-    let binaryen_filename = format!("binaryen-version_{BINARYEN_VERSION}-{arch_os}.tar.gz");
-    let binaryen_url = format!(
-        "https://github.com/WebAssembly/binaryen/releases/download/version_{BINARYEN_VERSION}/{binaryen_filename}"
-    );
-    download_tool(
-        "wasm-opt",
-        "binaryen",
-        BINARYEN_VERSION,
-        &binaryen_filename,
-        &binaryen_url,
-        &possible_executables,
-    )
-}
-
-fn get_existing_tool(
-    tool_name: &'static str,
-    toolchain: &'static str,
-    version: &str,
-    possible_exes: &[&'static str],
-    env_var: &str,
-) -> Result<Option<PathBuf>> {
-    if let Ok(tool_path) = std::env::var(env_var) {
-        let tool_dir = PathBuf::from(tool_path);
-
-        for exe in possible_exes {
-            let tool_exe = tool_dir.join("bin").join(exe);
-            if tool_exe.exists() {
-                return Ok(Some(tool_exe));
-            }
-        }
-
-        Err(LoaderError::WasmTool(WasmToolError {
-            exe: tool_name,
-            toolchain,
-            tool_dir: tool_dir.to_string_lossy().to_string(),
-            possible_executables: possible_exes.to_vec(),
-            download: false,
-        }))?;
-    }
-
-    let cache_dir = etcetera::choose_base_strategy()?
-        .cache_dir()
-        .join("tree-sitter");
-    fs::create_dir_all(&cache_dir).map_err(|error| {
-        LoaderError::IO(IoError {
-            error,
-            path: Some(cache_dir.clone()),
-        })
-    })?;
-
-    let toolchain_dir = cache_dir.join(toolchain);
-    let version_file = toolchain_dir.join(".version");
-
-    // If a cached toolchain exists but the version doesn't match, remove it
-    if toolchain_dir.exists() {
-        let cached_version =
-            fs::read_to_string(&version_file).unwrap_or_else(|_| "unknown".to_string());
-        if cached_version.trim() != version {
-            eprintln!(
-                "Cached {toolchain} version ({}) doesn't match expected version ({version}), re-downloading",
-                cached_version.trim(),
-            );
-            fs::remove_dir_all(&toolchain_dir).ok();
-            return Ok(None);
-        }
-    }
-
-    let tool_dir = toolchain_dir.join("bin");
-
-    for exe in possible_exes {
-        let tool_exe = tool_dir.join(exe);
-        if tool_exe.exists() {
-            return Ok(Some(tool_exe));
-        }
-    }
-
-    Ok(None)
-}
-
-fn download_tool(
-    tool_name: &'static str,
-    toolchain: &'static str,
-    version: &str,
-    filename: &str,
-    url: &str,
-    possible_exes: &[&'static str],
-) -> Result<PathBuf> {
-    let cache_dir = etcetera::choose_base_strategy()?
-        .cache_dir()
-        .join("tree-sitter");
-    let tool_dir = cache_dir.join(toolchain);
-
-    fs::create_dir_all(&tool_dir).map_err(|error| {
-        LoaderError::IO(IoError {
-            error,
-            path: Some(tool_dir.clone()),
-        })
-    })?;
-
-    eprintln!("Downloading {tool_name} from {url}...");
-    let temp_tar_path = cache_dir.join(filename);
-
-    let status = Command::new("curl")
-        .arg("-f")
-        .arg("-L")
-        .arg("-o")
-        .arg(&temp_tar_path)
-        .arg(url)
-        .status()
-        .map_err(|e| {
-            LoaderError::Curl(
-                url.to_string(),
-                IoError {
-                    error: e,
-                    path: None,
-                },
-            )
-        })?;
-
-    if !status.success() {
-        Err(LoaderError::WasmToolDownload {
-            tool: tool_name,
-            url: url.to_string(),
-        })?;
-    }
-
-    eprintln!("Extracting {tool_name} to {}...", tool_dir.display());
-    extract_tar_gz_with_strip(&temp_tar_path, &tool_dir)?;
-
-    fs::write(tool_dir.join(".version"), version).ok();
-
-    fs::remove_file(temp_tar_path).ok();
-    for exe in possible_exes {
-        let tool_exe = tool_dir.join("bin").join(exe);
-        if tool_exe.exists() {
-            return Ok(tool_exe);
-        }
-    }
-
-    Err(LoaderError::WasmTool(WasmToolError {
-        exe: tool_name,
-        toolchain,
-        tool_dir: tool_dir.to_string_lossy().to_string(),
-        possible_executables: possible_exes.to_vec(),
-        download: true,
-    }))?
-}
-
 /// Extracts a tar.gz archive with `tar`, stripping the first path component.
 fn extract_tar_gz_with_strip(archive_path: &Path, destination: &Path) -> Result<()> {
     let status = Command::new("tar")
@@ -789,7 +525,7 @@ pub fn run_wasm_stdlib() -> Result<()> {
         .map(|line| format!("-Wl,--export={}", &line[1..line.len() - 2]))
         .collect::<Vec<String>>();
 
-    let clang_exe = ensure_wasi_sdk_exists()?;
+    let clang_exe = Loader::ensure_wasi_sdk_exists()?;
 
     let compile_output = Command::new(&clang_exe)
         .args([
@@ -822,7 +558,7 @@ pub fn run_wasm_stdlib() -> Result<()> {
         "Failed to compile the Tree-sitter Wasm stdlib",
     )?;
 
-    let wasm_opt_exe = ensure_binaryen_exists()?;
+    let wasm_opt_exe = Loader::ensure_binaryen_exists()?;
 
     let opt_output = Command::new(&wasm_opt_exe)
         .args(["stdlib.wasm", "-Os", "-o", "stdlib.wasm"])

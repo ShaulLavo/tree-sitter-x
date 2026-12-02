@@ -170,6 +170,7 @@ struct UpgradeWasmtime {
 }
 
 fn main() {
+    tree_sitter_cli::logger::init();
     let result = run();
     if let Err(err) = &result {
         // Ignore BrokenPipe errors

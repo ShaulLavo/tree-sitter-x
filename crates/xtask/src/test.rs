@@ -6,8 +6,9 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use regex::Regex;
+use tree_sitter_loader::Loader;
 
-use crate::{Test, bail_on_err, build_wasm::ensure_wasi_sdk_exists};
+use crate::{Test, bail_on_err};
 
 pub fn run(args: &Test) -> Result<()> {
     let test_flags = if args.address_sanitizer {
@@ -159,7 +160,7 @@ pub fn run_wasm() -> Result<()> {
 }
 
 pub fn run_rust_wasm_web() -> Result<()> {
-    let clang = ensure_wasi_sdk_exists()?;
+    let clang = Loader::ensure_wasi_sdk_exists()?;
     let manifest_path = Path::new("test/fixtures/rust_wasm_web/Cargo.toml");
     let target_dir = Path::new("target/rust-wasm-web-test");
     let target = "wasm32-unknown-unknown";
