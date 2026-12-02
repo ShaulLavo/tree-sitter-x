@@ -1,0 +1,73 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "tags": ["-testonly"],
+  "workspaces": {
+    ".": {
+      "entry": [
+        "docs/src/assets/js/playground.js",
+        "crates/generate/src/dsl.js",
+        "lib/binding_rust/js_loader.js",
+        ".github/scripts/wasm_stdlib.js"
+      ],
+      "project": [
+        "scripts/**/*.{ts,mts,mjs,js}",
+        "docs/src/assets/js/**/*.js",
+        "crates/generate/src/**/*.js",
+        "lib/binding_rust/**/*.js",
+        ".github/scripts/**/*.js"
+      ]
+    },
+    "lib/binding_web": {
+      "entry": [
+        "src/index.ts",
+        "script/*.{ts,js,mjs,cjs}",
+        "test/*.test.ts"
+      ],
+      "project": [
+        "src/**/*.ts",
+        "script/**/*.{ts,js,mjs,cjs}",
+        "test/**/*.ts",
+        "!test/vendor/**"
+      ]
+    },
+    "lib/scope-compat": {
+      "entry": [
+        "js/index.ts"
+      ],
+      "project": [
+        "js/**/*.ts"
+      ],
+      "ignoreBinaries": ["tsc"]
+    },
+    "test/highlight-compat": {
+      "entry": [
+        "src/cli/*.ts",
+        "scripts/*.ts",
+        "tests/*.test.ts",
+        "manifest/extract-product-profile.mjs",
+        "manifest/*.test.mjs",
+        "manifest/*.platform.test.mjs"
+      ],
+      "project": [
+        "src/**/*.ts",
+        "scripts/**/*.ts",
+        "tests/**/*.ts",
+        "manifest/**/*.{js,mjs,ts}"
+      ],
+      "ignoreBinaries": ["mkfifo"]
+    },
+    "crates/cli/eslint": {
+      "project": [
+        "*.js"
+      ]
+    },
+    "crates/cli/npm": {
+      "entry": [
+        "dsl.d.ts"
+      ],
+      "project": [
+        "*.{js,d.ts}"
+      ]
+    }
+  }
+}

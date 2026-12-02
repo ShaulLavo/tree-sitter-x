@@ -14,7 +14,7 @@ export interface PresentationKey {
   readonly view: Publication; readonly themeRevision: string; readonly profile: NormalizedTheme['profile'];
   readonly framing: FramingPolicy;
 }
-export interface StyleSnapshot { readonly key: PresentationKey; readonly scopes: ScopeSnapshot; readonly runs: readonly StyleRun[]; readonly metadata: null }
+interface StyleSnapshot { readonly key: PresentationKey; readonly scopes: ScopeSnapshot; readonly runs: readonly StyleRun[]; readonly metadata: null }
 export interface PresentationLease { readonly snapshot: StyleSnapshot; retain(): PresentationLease; release(): void }
 export type PresentationOutcome = Readonly<{ kind: 'complete'; key: PresentationKey }> | Failure | OperationalFailure
   | Readonly<{ kind: 'unavailable'; reason: 'scope-not-current' | 'closed' }>

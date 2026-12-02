@@ -1,6 +1,24 @@
 import { address } from '../src/native/decode.ts';
 
-export function observeRuntimeAllocations() {
+type AllocatorWrapper = (
+  exports: Record<string, unknown>,
+  observed: (name: string, fn: CallableFunction) => (...args: unknown[]) => unknown,
+) => boolean;
+
+const ALLOCATORS = ['malloc', 'calloc', 'realloc', 'free'] as const;
+
+function directWrapper(
+  exports: Record<string, unknown>,
+  observed: (name: string, fn: CallableFunction) => (...args: unknown[]) => unknown,
+): boolean {
+  for (const name of ALLOCATORS) {
+    const fn = exports[name];
+    if (typeof fn === 'function') exports[name] = observed(name, fn);
+  }
+  return true;
+}
+
+export function observeRuntimeAllocations(wrapExports: AllocatorWrapper = directWrapper) {
   const original = WebAssembly.instantiate;
   const live = new Set<number>();
   const calls = new Map<string, number>();
@@ -15,19 +33,19 @@ export function observeRuntimeAllocations() {
     if (pointer) live.add(pointer);
   }
 
+  function observed(name: string, fn: CallableFunction) {
+    return (...args: unknown[]) => {
+      if (grow && name !== 'free' && memory) { grow = false; memory.grow(1); }
+      const result: unknown = Reflect.apply(fn, undefined, args);
+      record(name, args, result);
+      return result;
+    };
+  }
+
   function wrap(instance: WebAssembly.Instance): WebAssembly.Instance {
-    const exports = { ...instance.exports };
+    const exports: Record<string, unknown> = { ...instance.exports };
     if (exports.memory instanceof WebAssembly.Memory) memory = exports.memory;
-    for (const name of ['malloc','calloc','realloc','free']) {
-      const fn = exports[name];
-      if (typeof fn !== 'function') continue;
-      exports[name] = (...args: unknown[]) => {
-        if (grow && name !== 'free' && memory) { grow = false; memory.grow(1); }
-        const result: unknown = Reflect.apply(fn, undefined, args);
-        record(name, args, result);
-        return result;
-      };
-    }
+    if (!wrapExports(exports, observed)) return instance;
     return new Proxy(instance, { get(target, key) { return key === 'exports' ? exports : Reflect.get(target, key, target); } });
   }
 

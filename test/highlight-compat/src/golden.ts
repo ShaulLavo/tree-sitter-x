@@ -37,7 +37,7 @@ export function referenceRefusal(profileId: string): string {
 }
 
 // Windows checkouts reject ':' in paths; '+' never occurs in a profile id, so the mapping inverts.
-export function profileDirName(profileId: string): string {
+function profileDirName(profileId: string): string {
   return profileId.replace(':', '+')
 }
 

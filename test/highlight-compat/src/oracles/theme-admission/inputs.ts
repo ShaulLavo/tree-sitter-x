@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto'
 import { CONTRACT_AUTHORITY, type Admission, type AdmissionInput, type AdmissionSuite, type Json, type ObjectValue, type ResourceLocation, type Warning } from './schema.ts'
 
 export const sha256 = (bytes: string | Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
-export const canonical = (value: unknown): string => JSON.stringify(value)
+const canonical = (value: unknown): string => JSON.stringify(value)
 export const identity = (domain: string, value: unknown): string => sha256(`${domain}\0${canonical(value)}`)
-export const pointer = (key: string): string => key.replaceAll('~', '~0').replaceAll('/', '~1')
-export const resourceLocation = (resource: string, jsonPointer: string): ResourceLocation => ({ kind: 'resource', resource, jsonPointer, byteOffset: null })
+const pointer = (key: string): string => key.replaceAll('~', '~0').replaceAll('/', '~1')
+const resourceLocation = (resource: string, jsonPointer: string): ResourceLocation => ({ kind: 'resource', resource, jsonPointer, byteOffset: null })
 const root = 'admission:/root'
 const base = 'admission:/base'
 const stacks = [

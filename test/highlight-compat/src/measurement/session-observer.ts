@@ -6,7 +6,7 @@ import { replaceMethod } from './observer.ts';
 import { record } from './model.ts';
 
 export interface CallCounts { readonly parseCalls: number; readonly scopeCalls: number; readonly themeCompileCalls: number; readonly themeResolveCalls: number; readonly decodedSegmentBytes: number }
-export interface NativeWork { readonly capturesSeen: number; readonly intervalsKept: number; readonly droppedEmpty: number; readonly droppedExclusive: number; readonly droppedDuplicate: number }
+interface NativeWork { readonly capturesSeen: number; readonly intervalsKept: number; readonly droppedEmpty: number; readonly droppedExclusive: number; readonly droppedDuplicate: number }
 export function installSessionCallCounters(ctx: MeasurementContext) {
   const releases = new Releases();
   let counts = { parseCalls: 0, scopeCalls: 0, themeCompileCalls: 0, themeResolveCalls: 0, decodedSegmentBytes: 0 };

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
-export function artifactFiles(root: string): string[] {
+function artifactFiles(root: string): string[] {
   const status = lstatSync(root, { throwIfNoEntry: false })
   if (status === undefined) return []
   if (!status.isDirectory()) throw new Error(`unsupported artifact entry: ${root}`)

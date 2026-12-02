@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@v7.0.0
@@ -25,6 +27,7 @@ jobs:
           node-version: 26.12.1
           cache: npm
           cache-dependency-path: |
+            package-lock.json
             test/highlight-compat/package-lock.json
             lib/binding_web/package-lock.json
 
@@ -51,6 +54,15 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Check unused code and copy-paste duplication
+        working-directory: .
+        env:
+          JSCPD_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD^1') }}
+        run: |
+          npm ci
+          npm run check:unused
+          npm run check:duplicates
 
       - name: Build scope-compat TypeScript output
         run: |

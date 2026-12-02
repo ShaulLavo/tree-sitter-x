@@ -32,7 +32,7 @@ function laneReport(lane: Lane, warmups: number, runs: readonly SessionRun[]) {
     latency: samples.length ? distribution(samples.map(sample => lane === 'cold-open' ? sample.firstOutputFromWorkerStartMs : sample.lifecycleMs)) : null,
     processLaunchToExit: runs.length ? distribution(runs.map(run => run.processLaunchToExitMs)) : null, runs };
 }
-export const SESSION_UNAVAILABLE = Object.freeze({
+const SESSION_UNAVAILABLE = Object.freeze({
   bytesScanned: unsupported('No instrumented native or source-fact scanning byte counter.'),
   invalidationExtent: unsupported('Full-document-on-owner-change is policy, not a measured invalidation counter.'),
   sourceSuffixMovement: unsupported('Owner applies edits, but suffix movement bytes/time are not exposed.'),

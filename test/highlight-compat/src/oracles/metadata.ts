@@ -70,7 +70,7 @@ export type MetadataAcquisition =
   | { readonly kind: 'measured'; readonly track: MetadataTrack; readonly codebook: string }
   | { readonly kind: 'unavailable'; readonly ranges: readonly MetadataGap[]; readonly codebook: string }
 
-export type BinaryResult = Pick<ReturnType<Grammar['tokenizeLine2']>, 'tokens' | 'stoppedEarly'>
+type BinaryResult = Pick<ReturnType<Grammar['tokenizeLine2']>, 'tokens' | 'stoppedEarly'>
 export type BinaryObserver = (line: string, result: BinaryResult) => void
 
 export function canonicalRoot(languageId: string, registrations: readonly LanguageRegistration[]): NativeLanguage {

@@ -1,7 +1,7 @@
 /// <reference lib="dom" />
-export const NONE = 0xffffffff;
+const NONE = 0xffffffff;
 export interface Window { readonly start: number; readonly end: number }
-export interface Failure { readonly status: 1 | 2 | 3 | 4; readonly detail: number; readonly value: number }
+interface Failure { readonly status: 1 | 2 | 3 | 4; readonly detail: number; readonly value: number }
 export interface DecodedResult {
   readonly status: 0;
   readonly segments: Uint32Array;

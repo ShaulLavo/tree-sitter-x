@@ -46,7 +46,7 @@ export function queryPatterns(source: string): QueryPattern[] {
   })
 }
 
-export const TEXT_OPERATORS = [
+const TEXT_OPERATORS = [
   'eq?', 'not-eq?', 'any-eq?', 'any-not-eq?',
   'match?', 'not-match?', 'any-match?', 'any-not-match?',
   'any-of?', 'not-any-of?',

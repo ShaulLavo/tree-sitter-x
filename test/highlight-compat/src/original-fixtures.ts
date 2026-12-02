@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const ORIGINAL_ROOT = fileURLToPath(new URL('../fixtures/original/', import.meta.url))
+const ORIGINAL_ROOT = fileURLToPath(new URL('../fixtures/original/', import.meta.url))
 
 /** A committed adversarial input; `languageId` is its directory, a Shiki grammar name. */
 export interface OriginalFixture {

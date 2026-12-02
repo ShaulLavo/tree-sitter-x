@@ -23,7 +23,7 @@ export interface TreeSitterNode {
   walk?(): TreeSitterCursor;
 }
 
-export interface TreeSitterCursor {
+interface TreeSitterCursor {
   readonly nodeIsNamed: boolean;
   readonly nodeType: string;
   readonly startIndex: number;

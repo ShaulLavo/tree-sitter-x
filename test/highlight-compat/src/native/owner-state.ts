@@ -1,10 +1,10 @@
 import { integer } from './edit-batch.ts';
 import type { TextSpan } from './edit-batch.ts';
 export type Brand<T, Name extends string> = T & { readonly __brand: Name };
-export type DocumentEpoch = Brand<number, 'DocumentEpoch'>;
-export type Revision = Brand<number, 'Revision'>;
-export type SyntaxGeneration = Brand<number, 'SyntaxGeneration'>;
-export type RequestId = Brand<number, 'RequestId'>;
+type DocumentEpoch = Brand<number, 'DocumentEpoch'>;
+type Revision = Brand<number, 'Revision'>;
+type SyntaxGeneration = Brand<number, 'SyntaxGeneration'>;
+type RequestId = Brand<number, 'RequestId'>;
 export type ViewId = Brand<number, 'ViewId'>;
 export type InterestGeneration = Brand<number, 'InterestGeneration'>;
 export type ThemeGeneration = Brand<number, 'ThemeGeneration'>;

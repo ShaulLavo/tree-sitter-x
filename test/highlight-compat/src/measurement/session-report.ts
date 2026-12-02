@@ -14,7 +14,7 @@ import { sourceIdentity } from './session-checkpoint.ts';
 import { numericLimits } from './session-case.ts';
 import { jsonBytes } from './bounds.ts';
 
-export function duration(value: unknown): number {
+function duration(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new Error('Invalid session duration');
   return value;
 }
@@ -59,7 +59,7 @@ function counts(value: unknown, cold: boolean): Counts {
   return { parseCalls: evidence(input.parseCalls, cold), scopeCalls: evidence(input.scopeCalls, cold), themeCompileCalls: evidence(input.themeCompileCalls, cold),
     themeResolveCalls: evidence(input.themeResolveCalls, cold), decodedSegmentBytes: evidence(input.decodedSegmentBytes, cold) };
 }
-export function parseMemory(value: unknown): MemoryCheckpoint {
+function parseMemory(value: unknown): MemoryCheckpoint {
   const input = record(value), routed = record(input.routedAllocator), process = record(input.process), charged = record(input.retainedOutputBudgetChargeBytes);
   exactKeys(charged, ['kind', 'value']); literal(charged.kind, 'observed');
   const calls = Object.fromEntries(Object.entries(record(routed.calls)).map(([key, value]) => [key, number(value)]));

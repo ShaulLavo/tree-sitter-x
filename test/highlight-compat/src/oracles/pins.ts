@@ -33,7 +33,7 @@ interface ProductProfile {
   readonly languages: { readonly registrations: readonly ProductRegistration[] }
 }
 
-export interface ProductRegistration {
+interface ProductRegistration {
   readonly name: string
   readonly scopeName: string
   readonly embeddedLangsLazy: readonly string[] | null

@@ -36,7 +36,7 @@ type NativeSelectOutcome = Awaited<ReturnType<ThemePresentation['select']>>
 export type ThemeAttempt = { readonly kind: 'complete'; readonly theme: string; readonly contentRevision: string; readonly acquisitionRevision: string;
   readonly targetIdentity: string; readonly normalizedPacketDigest: string; readonly resourceDigest: string; readonly assetDigest: string; readonly warnings: readonly OutsideScore[] }
   | { readonly kind: 'failed'; readonly theme: string; readonly outcome: Exclude<NativeSelectOutcome, { readonly kind: 'complete' }>; readonly warnings: readonly OutsideScore[] }
-export interface NativeWaveEvidence {
+interface NativeWaveEvidence {
   readonly requestedProfile: ScopeRequest['profile']
   readonly framing: FramingPolicy
   readonly scopeIdentity: Pick<ScopeSnapshot, 'owner' | 'generation' | 'work'> | null
@@ -59,7 +59,7 @@ export function wavePolicy(profile: ScopeRequest['profile']): { readonly normali
   return { normalization: 'product', framing: 'future010-product-lines-v1' }
 }
 interface ThemeAsset { readonly id: string; readonly version: string; readonly path: string; readonly sha256: string }
-export function themeAssets(): readonly ThemeAsset[] {
+function themeAssets(): readonly ThemeAsset[] {
   const manifest = object(JSON.parse(readFileSync(new URL('../../manifest/assets.json', import.meta.url), 'utf8')))
   return list(manifest.themes).map(value => {
     const row = object(value), id = string(row.id)

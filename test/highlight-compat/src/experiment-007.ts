@@ -56,7 +56,7 @@ export function historicalPackManifests(): Record<string, string> {
   return Object.fromEntries(packs.map(pack => [pack.id, fixedBytes(pack.id, 'pack.json', pack.manifestSha256)]));
 }
 
-export function checkHistoricalPack(pack: NativePack, expected: FixedPack): void {
+function checkHistoricalPack(pack: NativePack, expected: FixedPack): void {
   const query = expected.queries.map(([path, hash]) => fixedBytes(expected.id, path, hash)).join('\n');
   if (pack.spec.id !== expected.id || pack.spec.languageId !== expected.id || pack.spec.version !== expected.version || pack.engine.querySha256 !== sha256(query)) {
     throw new Error(`007 ${expected.id}: loaded pack differs from fixed experiment`);

@@ -7,7 +7,7 @@ import { addBytes, boundedJson } from './bounds.ts';
 export const SESSION_LIMITS = Object.freeze({ caseFileBytes: 8 * 1048576, workerInputBytes: 16 * 1048576,
   sourceUnits: 1048576, insertionUnits: 1048576, edits: 16, themeBytes: 65536,
   checkpointBytes: 4 * 1048576, reportBytes: 16 * 1048576 });
-export type SessionLimits = typeof SESSION_LIMITS;
+type SessionLimits = typeof SESSION_LIMITS;
 export type Bounds = { readonly [K in keyof SessionLimits]: number };
 const numeric = new WeakMap<Bounds, NumericLimits>();
 export function numericLimits(bounds: Bounds = SESSION_LIMITS): NumericLimits {

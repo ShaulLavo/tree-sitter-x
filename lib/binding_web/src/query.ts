@@ -183,14 +183,14 @@ export type PredicateStep = CapturePredicateStep | StringPredicateStep;
  *
  * The `name` field is the name of the capture.
  */
-export interface CapturePredicateStep { type: 'capture', name: string }
+interface CapturePredicateStep { type: 'capture', name: string }
 
 /**
  * A step in a predicate that refers to a string.
  *
  * The `value` field is the string value.
  */
-export interface StringPredicateStep { type: 'string', value: string }
+interface StringPredicateStep { type: 'string', value: string }
 
 const isCaptureStep = (step: PredicateStep): step is Extract<PredicateStep, { type: 'capture' }> =>
   step.type === 'capture';
@@ -409,7 +409,7 @@ function createQueryTextReader(): (node: Node) => string {
 }
 
 /** Error codes returned from tree-sitter query parsing */
-export const QueryErrorKind = {
+const QueryErrorKind = {
   Syntax: 1,
   NodeName: 2,
   FieldName: 3,
@@ -418,10 +418,10 @@ export const QueryErrorKind = {
 } as const;
 
 /** An error that occurred while parsing a query string. */
-export type QueryErrorKind = typeof QueryErrorKind[keyof typeof QueryErrorKind];
+type QueryErrorKind = typeof QueryErrorKind[keyof typeof QueryErrorKind];
 
 /** Information about a {@link QueryError}. */
-export interface QueryErrorInfo {
+interface QueryErrorInfo {
   [QueryErrorKind.NodeName]: { word: string };
   [QueryErrorKind.FieldName]: { word: string };
   [QueryErrorKind.CaptureName]: { word: string };
@@ -430,7 +430,7 @@ export interface QueryErrorInfo {
 }
 
 /** Error thrown when parsing a tree-sitter query fails */
-export class QueryError extends Error {
+class QueryError extends Error {
   constructor(
     public kind: QueryErrorKind,
     public info: QueryErrorInfo[typeof kind],

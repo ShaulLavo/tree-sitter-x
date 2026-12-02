@@ -1,0 +1,29 @@
+{
+  "path": ["."],
+  "format": ["typescript", "tsx", "javascript", "jsx", "rust", "c", "c-header"],
+  "minLines": 10,
+  "minTokens": 100,
+  "mode": "mild",
+  "reporters": ["console"],
+  "absolute": true,
+  "gitignore": true,
+  "ignore": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/target/**",
+    "**/build/**",
+    "lib/binding_rust/bindings.rs",
+    "lib/binding_web/web-tree-sitter.*",
+    "lib/binding_web/debug/**",
+    "lib/binding_web/test/vendor/**",
+    "lib/src/unicode/**",
+    "lib/src/wasm-stdlib/external_scanner_stdlib.h",
+    "crates/cli/src/templates/**",
+    "test/fixtures/**",
+    "test/highlight-compat/fixtures/**",
+    "test/highlight-compat/artifacts/**",
+    "test/highlight-compat/golden/**",
+    "test/highlight-compat/baselines/**",
+    "test/highlight-compat/references/**"
+  ]
+}

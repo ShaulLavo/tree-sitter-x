@@ -67,7 +67,7 @@ function safeDirectory(path: string): void {
     need(!lstatSync(cursor).isSymbolicLink() && lstatSync(cursor).isDirectory(), 'Symlink/non-directory output path')
   }
 }
-export function boundedRead(path: string): Buffer {
+function boundedRead(path: string): Buffer {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
   try {
     const stat = fstatSync(fd)
@@ -387,7 +387,7 @@ function requestFor(intake: JsJsxIntake, row: ScopeRequest): { input: WaveInput;
   need(input, 'Unknown planned fixture')
   return { input, request: { row, source: readWaveSource(input), themes: intake.themes, selectionSha256: intake.selectionSha256 } }
 }
-export function readExecution(directory: string, intake: JsJsxIntake, identity: ReturnType<typeof collectionIdentity>): Execution {
+function readExecution(directory: string, intake: JsJsxIntake, identity: ReturnType<typeof collectionIdentity>): Execution {
   const value = object(jsonFile(safeFile(directory, 'execution.json'))), requests = planWave(intake).scopeRows
   need(value.schema === '010-native-wave-collection-1', 'Wrong collection schema')
   same(value.identity, identity, 'Changed collection/implementation/pack identity')

@@ -30,9 +30,9 @@ export interface Counts {
   readonly themeCompileCalls: Evidence<number>; readonly themeResolveCalls: Evidence<number>;
   readonly decodedSegmentBytes: Evidence<number>;
 }
-export type Step = 'open-to-output' | 'edit-to-output' | 'theme-to-output' | 'dispose';
-export type StepIdentity = Readonly<{ before: OwnerKey | null; after: OwnerKey | null }>;
-export interface StepBase { readonly durationMs: number; readonly counts: Counts; readonly nativeWork: Evidence<ReturnType<SessionCounters['work']>>; readonly before: MemoryCheckpoint; readonly after: MemoryCheckpoint }
+type Step = 'open-to-output' | 'edit-to-output' | 'theme-to-output' | 'dispose';
+type StepIdentity = Readonly<{ before: OwnerKey | null; after: OwnerKey | null }>;
+interface StepBase { readonly durationMs: number; readonly counts: Counts; readonly nativeWork: Evidence<ReturnType<SessionCounters['work']>>; readonly before: MemoryCheckpoint; readonly after: MemoryCheckpoint }
 export type StepRecord = StepBase & (Readonly<{ step: 'edit-to-output'; identity: { readonly before: OwnerKey; readonly after: OwnerKey; readonly edit: Extract<EditOutcome, { kind: 'ready' }>; readonly invalidation: { readonly kind: 'policy-derived'; readonly policy: 'full-document-on-owner-change'; readonly oldRange: { readonly from: number; readonly to: number }; readonly newRange: { readonly from: number; readonly to: number } } } }>
   | Readonly<{ step: Exclude<Step, 'edit-to-output'>; identity: StepIdentity }>);
 export interface SessionSample {
@@ -40,7 +40,7 @@ export interface SessionSample {
   readonly steps: readonly StepRecord[]; readonly checkpoints: readonly CheckpointRecord[];
   readonly memory: readonly { readonly phase: string; readonly value: MemoryCheckpoint }[];
 }
-export function countsEvidence(counts: CallCounts | undefined): Counts {
+function countsEvidence(counts: CallCounts | undefined): Counts {
   const missing = unsupported('Cold call counters are unarmed; a positive parse/classify/theme control would prime first output.');
   if (!counts) return { parseCalls: missing, scopeCalls: missing, themeCompileCalls: missing, themeResolveCalls: missing, decodedSegmentBytes: missing };
   return { parseCalls: observed(counts.parseCalls), scopeCalls: observed(counts.scopeCalls), themeCompileCalls: observed(counts.themeCompileCalls),
@@ -52,7 +52,7 @@ function nativeWork(counters: SessionCounters | undefined, from: number) {
 function delta(counters: SessionCounters | undefined, before: CallCounts | undefined): Counts {
   return countsEvidence(counters && before ? subtractCounts(counters.read(), before) : undefined);
 }
-export function memory(ctx: MeasurementContext, lifetime?: SessionLifetime) {
+function memory(ctx: MeasurementContext, lifetime?: SessionLifetime) {
   return { routedAllocator: ctx.allocations.snapshot(), componentLiveBlocks: ctx.component.liveAllocations(),
     wasmCapacityBytes: ctx.runtime.heap().byteLength, process: process.memoryUsage(),
     retainedOutputBudgetChargeBytes: observed(lifetime?.session.retainedBytes() ?? 0),

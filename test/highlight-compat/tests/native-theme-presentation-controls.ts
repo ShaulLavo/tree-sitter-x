@@ -18,8 +18,8 @@ export function value<T>(result: Outcome<T> | OperationalFailure): T {
   if (result.kind !== 'ok') throw new Error(JSON.stringify(result));
   return result.value;
 }
-export const suite = generateNativeThemeSuite();
-export function fixture(id: string, profile: Profile = 'raw') {
+const suite = generateNativeThemeSuite();
+function fixture(id: string, profile: Profile = 'raw') {
   const found = suite.fixtures.find(item => item.id === id && item.profile === profile);
   if (!found) throw new Error('Missing independent theme fixture');
   return found;

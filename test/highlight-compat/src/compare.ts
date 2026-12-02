@@ -66,7 +66,7 @@ export interface TrackReport<V> {
   readonly boundaries: Boundaries
 }
 
-export interface CategoryCount {
+interface CategoryCount {
   readonly count: number
   readonly units: number
 }
@@ -84,13 +84,13 @@ export interface FieldCount {
   readonly nonWhitespaceUnits?: number
 }
 
-export type StyleField = 'foreground' | 'background' | 'fontStyle'
+type StyleField = 'foreground' | 'background' | 'fontStyle'
 
 export interface StyleReport extends TrackReport<Style> {
   readonly fields: Readonly<Record<StyleField, FieldCount>>
 }
 
-export type MetadataReport = TrackReport<string>
+type MetadataReport = TrackReport<string>
 
 export type Outcome<T> = { readonly compared: true; readonly report: T } | { readonly compared: false; readonly reason: string }
 

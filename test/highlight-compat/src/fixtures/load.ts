@@ -9,7 +9,7 @@ import { adaptTreeSitter } from './tree-sitter.ts'
 import type { CaptureExpectation } from './tree-sitter.ts'
 import type { Fixture, FixtureArtifact, FixtureAssociation } from './types.ts'
 
-export interface DiagnosticScopeSet {
+interface DiagnosticScopeSet {
   readonly artifact: FixtureArtifact
   readonly association: FixtureAssociation
   readonly grammar: string

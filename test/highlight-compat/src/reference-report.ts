@@ -223,7 +223,7 @@ export interface ReferenceReport {
   readonly attribution: Attribution
 }
 
-export function formatReport(fixtures: readonly ReferenceInput[], conformance: readonly ConformanceInput[]): ReferenceReport {
+function formatReport(fixtures: readonly ReferenceInput[], conformance: readonly ConformanceInput[]): ReferenceReport {
   const fixtureObservations = observationsOf(fixtures, ORACLE_PROFILES)
   const conformanceObservations = observationsOf(conformance, CONFORMANCE_PROFILES)
   const observations = [...fixtureObservations, ...conformanceObservations]

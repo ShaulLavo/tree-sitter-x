@@ -27,7 +27,7 @@ export async function* originalCases(profileId: OracleProfileId): AsyncIterable<
 }
 
 /** Equal apart from the profile and engine identities, which always differ between two profiles. */
-export function sameContent(a: DocumentResult, b: DocumentResult): boolean {
+function sameContent(a: DocumentResult, b: DocumentResult): boolean {
   return serializeResult({ ...a, profileId: b.profileId, engine: b.engine }) === serializeResult(b)
 }
 

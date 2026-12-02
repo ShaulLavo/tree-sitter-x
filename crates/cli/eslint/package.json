@@ -17,7 +17,8 @@
     "tree-sitter"
   ],
   "dependencies": {
-    "eslint-plugin-jsdoc": "^62.7.0"
+    "eslint-plugin-jsdoc": "^62.7.0",
+    "globals": "^16.0.0"
   },
   "peerDependencies": {
     "eslint": ">= 9"

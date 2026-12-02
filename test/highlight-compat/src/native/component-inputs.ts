@@ -82,7 +82,7 @@ export function checkImports(module: WebAssembly.Module, allowed: ReadonlySet<st
   for (const item of WebAssembly.Module.imports(module)) checkImport(item, allowed);
 }
 
-export function checkImport(item: WebAssembly.ModuleImportDescriptor, allowed: ReadonlySet<string>): void {
+function checkImport(item: WebAssembly.ModuleImportDescriptor, allowed: ReadonlySet<string>): void {
   const forbidden = item.name.startsWith('ts_parser_') || ['ts_tree_edit', 'ts_tree_copy', 'ts_tree_delete'].includes(item.name);
   const direct = item.module === 'env' && item.kind === 'function';
   const indirect = item.module === 'GOT.func' && item.kind === 'global';

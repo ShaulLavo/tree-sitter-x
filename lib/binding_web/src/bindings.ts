@@ -3,7 +3,7 @@ import createModule, { type ModuleOptions } from './wasi-module';
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 import { type Parser } from './parser';
 
-export let Module: MainModule | null = null;
+let Module: MainModule | null = null;
 let initialization: Promise<MainModule> | null = null;
 
 /**

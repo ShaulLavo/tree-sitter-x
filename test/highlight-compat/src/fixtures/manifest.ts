@@ -30,7 +30,7 @@ export interface ManifestSource {
   readonly counts: { readonly selectedCandidateFiles: number; readonly inventoryFiles: number }
 }
 
-export interface ManifestGrammar {
+interface ManifestGrammar {
   readonly id: string
   readonly grammarFileId?: string
   readonly referenceCheckoutRevision?: string
