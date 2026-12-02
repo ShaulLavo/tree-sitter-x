@@ -11,6 +11,40 @@ import {
 } from '../../../lib/scope-compat/dist/theme.js';
 
 describe('cached JS TextMate theme matcher (ported theme_test controls)', () => {
+  it('limits theme compilation without an explicit step budget', () => {
+    const input = {
+      tokenColors: Array.from({ length: 3_000 }, (_, i) => ({
+        scope: `meta.parent${i} variable`,
+        settings: { foreground: '#123456' },
+      })),
+    };
+    expect(() => ScopeTheme.compile(input)).toThrow(expect.objectContaining({
+      status: 2, detail: 112, value: 4_000_000,
+    }));
+    ScopeTheme.compile(input, { maxSteps: 5_000_000 }).dispose();
+  });
+
+  it('limits theme resolution without an explicit step budget', () => {
+    const theme = ScopeTheme.compile({
+      tokenColors: [{ scope: 'meta.missing variable', settings: { foreground: '#123456' } }],
+    });
+    try {
+      const result = {
+        sourceLength: 1,
+        window: { start: 0, end: 1 },
+        segments: Uint32Array.of(0, 1, 0),
+        paths: [Array<number>(3_000).fill(0)],
+        scopes: ['variable'],
+      };
+      expect(() => theme.resolve(result)).toThrow(expect.objectContaining({
+        status: 2, detail: 116, value: 4_000_000,
+      }));
+      expect(theme.resolve(result, { maxSteps: 5_000_000 }).segments).toEqual(result.segments);
+    } finally {
+      theme.dispose();
+    }
+  });
+
   it('handles empty themes, empty paths, and compile budget caps', () => {
     const trie = compileThemeRules([]);
     expect(resolveThemePathTree(trie, [], [], { maxSteps: 0, maxOutputBytes: 0 })).toEqual([]);
