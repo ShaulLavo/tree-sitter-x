@@ -269,10 +269,11 @@ function overwriteCandidate(base: Candidate, rule: CompiledRule, depth: number):
   };
 }
 
-function specificity(a: Candidate, b: Candidate): number {
+function specificity(a: Candidate, b: Candidate, budget: StepBudget): number {
   if (a.depth !== b.depth) return a.depth - b.depth;
   const count = Math.min(a.contexts.length, b.contexts.length);
   for (let i = 0; i < count; i++) {
+    chargeSteps(budget, 1);
     const diff = a.contexts[i].atom.length - b.contexts[i].atom.length;
     if (diff !== 0) return diff;
   }
@@ -509,10 +510,10 @@ function matchThemeStepWithBudget(
   for (let i = 0; i < contexts.length; i++) {
     chargeSteps(budget, 1);
     const candidate = contexts[i];
-    if (best && specificity(candidate, best) <= 0) continue;
+    if (best && specificity(candidate, best, budget) <= 0) continue;
     if (parentsMatch(candidate.contexts, parentNames, parentLength, budget)) best = candidate;
   }
-  if (!best || specificity(node.main, best) > 0) best = node.main;
+  if (!best || specificity(node.main, best, budget) > 0) best = node.main;
   return best;
 }
 
@@ -735,14 +736,16 @@ export class ScopeTheme {
 
   resolve(result: ScopeResult, options?: ResolveThemeOptions): StyledResult {
     if (this.#disposed) throw new Error('Deleted ScopeTheme');
-    const useCache = !options;
+    const useCache = !options || (options.maxSteps === undefined && options.maxOutputBytes === undefined);
     if (useCache) {
       const cached = this.#resultCache.get(result);
       if (cached) return cached;
     }
     const budget: StepBudget = { steps: 0, limit: options?.maxSteps ?? DEFAULT_RESOLVE_STEPS, detail: 116 };
     const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
-    const prefixCount = options ? prefixTreeCount(result.paths, result.scopes, budget) : result.paths.length;
+    const prefixCount = options?.maxOutputBytes === undefined
+      ? result.paths.length
+      : prefixTreeCount(result.paths, result.scopes, budget);
     if (prefixCount > Math.floor(maxOutputBytes / 12)) {
       throw new ScopeCompatError(
         `Theme output limit exceeded (${maxOutputBytes})`,
