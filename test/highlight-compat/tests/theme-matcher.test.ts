@@ -45,6 +45,49 @@ describe('cached JS TextMate theme matcher (ported theme_test controls)', () => 
     }
   });
 
+  it('charges shared tokens when comparing context selectors', () => {
+    const prefix = 'meta.common '.repeat(32);
+    const input = {
+      tokenColors: Array.from({ length: 1_000 }, (_, i) => ({
+        scope: `meta.parent${i} ${prefix}variable`,
+        settings: { foreground: '#123456' },
+      })),
+    };
+    expect(() => ScopeTheme.compile(input)).toThrow(expect.objectContaining({
+      status: 2, detail: 112, value: 4_000_000,
+    }));
+    ScopeTheme.compile(input, { maxSteps: 25_000_000 }).dispose();
+  });
+
+  it('charges repeated path prefixes with implicit and explicit budgets', () => {
+    const theme = ScopeTheme.compile({});
+    const prefix = Array<number>(1_999).fill(0);
+    const result = {
+      sourceLength: 1,
+      window: { start: 0, end: 1 },
+      segments: Uint32Array.of(0, 1, 0),
+      paths: Array.from({ length: 2_100 }, (_, i) => prefix.concat(i + 1)),
+      scopes: ['source.test'].concat(Array.from({ length: 2_100 }, (_, i) => `variable.v${i}`)),
+    };
+    try {
+      for (const options of [undefined, {}, { maxSteps: 4_000_000 }]) {
+        expect(() => theme.resolve(result, options)).toThrow(expect.objectContaining({
+          status: 2, detail: 116, value: 4_000_000,
+        }));
+      }
+    } finally {
+      theme.dispose();
+    }
+  });
+
+  it('charges ancestry traversal in the path-tree resolver', () => {
+    const parents = Array.from({ length: 3_000 }, (_, i) => i - 1);
+    const names = Array<string>(parents.length).fill('source.test');
+    expect(() => resolveThemePathTree(compileThemeRules([]), parents, names)).toThrow(expect.objectContaining({
+      status: 2, detail: 116, value: 4_000_000,
+    }));
+  });
+
   it('handles empty themes, empty paths, and compile budget caps', () => {
     const trie = compileThemeRules([]);
     expect(resolveThemePathTree(trie, [], [], { maxSteps: 0, maxOutputBytes: 0 })).toEqual([]);
