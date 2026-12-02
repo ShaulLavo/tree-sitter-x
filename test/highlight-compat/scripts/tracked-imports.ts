@@ -17,7 +17,7 @@ export type CheckResult = { status: 0 | 1; stdout: string; stderr: string }
 
 const isSource = (file: string): boolean => /\.(?:[cm]?[jt]s|[jt]sx)$/.test(file)
 const isDeclaration = (file: string): boolean => /\.d\.[cm]?ts$/.test(file)
-const dataEntries = new Set(['fixtures', 'vendor', 'goldens', 'reports', 'node_modules', 'README.md', 'package-lock.json'])
+const dataEntries = new Set(['fixtures', 'vendor', 'goldens', 'reports', 'node_modules', 'README.md', 'bun.lock', 'bunfig.toml'])
 
 function stringMap(value: unknown): Record<string, string> {
   if (typeof value !== 'object' || value === null) throw new Error('package scripts must be an object')
