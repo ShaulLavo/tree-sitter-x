@@ -36,7 +36,13 @@ export function themePacket(atoms: readonly string[], rules: readonly NativeRule
   return bytes;
 }
 
-export interface PathPacket { readonly bytes: Uint8Array; readonly ids: readonly number[]; readonly count: number }
+export interface PathPacket {
+  readonly bytes: Uint8Array;
+  readonly ids: readonly number[];
+  readonly count: number;
+  readonly parents: readonly number[];
+  readonly names: readonly string[];
+}
 export function encodePathPacket(paths: readonly (readonly string[])[], options: Partial<InputLimits> = {}): Outcome<PathPacket> {
   return attempt(() => encode(paths, limits(INPUT_DEFAULTS, options, true)));
 }
@@ -46,10 +52,11 @@ function encode(paths: readonly (readonly string[])[], bounds: InputLimits): Pat
     cap(36,bounds.packetBytes,'packet-bytes');
     const bytes = new Uint8Array(36);
     write(new DataView(bytes.buffer),0,[0x31504853,1,36,0,0,0,0,0,0]);
-    return {bytes,ids:Object.freeze([]),count:0};
+    return {bytes,ids:Object.freeze([]),count:0,parents:Object.freeze([]),names:Object.freeze([])};
   }
   const names = new Map<string,number>(), pairs: number[] = [NONE,NONE], prefixes = new Map<string,number>();
-  const ids = paths.map(path => encodePath(path, names, pairs, prefixes, bounds));
+  const parents: number[] = [NONE], pathNames: string[] = [''];
+  const ids = paths.map(path => encodePath(path, names, pairs, parents, pathNames, prefixes, bounds));
   cap(pairs.length / 2, bounds.paths, 'paths');
   const strings = Array.from(names.keys(), name => encoder.encode(name));
   const namesAt = 36 + pairs.length * 4, stringsAt = namesAt + strings.length * 8;
@@ -59,9 +66,17 @@ function encode(paths: readonly (readonly string[])[], bounds: InputLimits): Pat
   write(view, 0, [0x31504853,1,total,names.size,names.size ? namesAt : 0,pairs.length / 2,36,
     total - stringsAt,total > stringsAt ? stringsAt : 0]);
   write(view,36,pairs); stringTable(view,bytes,namesAt,strings);
-  return {bytes,ids:Object.freeze(ids),count:pairs.length / 2};
+  return {bytes,ids:Object.freeze(ids),count:pairs.length / 2,parents:Object.freeze(parents),names:Object.freeze(pathNames)};
 }
-function encodePath(path: readonly string[], names: Map<string,number>, pairs: number[], prefixes: Map<string,number>, bounds: InputLimits): number {
+function encodePath(
+  path: readonly string[],
+  names: Map<string,number>,
+  pairs: number[],
+  parents: number[],
+  pathNames: string[],
+  prefixes: Map<string,number>,
+  bounds: InputLimits,
+): number {
   let parent = 0;
   for (const name of path) {
     if (!name || !name.isWellFormed() || /[\x00-\x20\x7f]/.test(name)) throw new Error('Invalid decoded scope name');
@@ -73,7 +88,7 @@ function encodePath(path: readonly string[], names: Map<string,number>, pairs: n
     const key = `${parent}:${nameId}`, known = prefixes.get(key);
     if (known !== undefined) { parent = known; continue; }
     cap(pairs.length / 2 + 1,bounds.paths,'paths');
-    const id = pairs.length / 2; pairs.push(parent,nameId); prefixes.set(key,id); parent = id;
+    const id = pairs.length / 2; pairs.push(parent,nameId); parents.push(parent); pathNames.push(name); prefixes.set(key,id); parent = id;
   }
   return parent;
 }

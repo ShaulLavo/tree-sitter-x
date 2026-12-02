@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeTheme, normalizedPacket, snapshotInput } from '../src/native/theme-input.ts';
 import { encodePathPacket } from '../src/native/theme-packet.ts';
-import { decodeThemeMatch, decodeThemeResult, nativeFailure, validateThemeLayout, THEME_LAYOUT } from '../src/native/theme-decode.ts';
 import type { AcquiredInput, Outcome, Profile } from '../src/native/theme-contract.ts';
 
 function value<T>(result: Outcome<T>): T {
@@ -97,26 +96,12 @@ describe('native theme acquisition and normalization', () => {
     expect(normalized({colors,tokenColors},'product')).toMatchObject({kind:'ok'});
   });
 });
-describe('request-owned paths and strict theme decoding', () => {
+describe('request-owned paths', () => {
   it('interns shared parent-first paths and preserves distinct full stacks', () => {
     const result = value(encodePathPacket([[],['source'],['source','a'],['source','a'],['a']]));
     expect(result.count).toBe(4); expect(result.ids).toEqual([0,1,2,2,3]);
     expect(encodePathPacket([['a']],{paths:1})).toMatchObject({kind:'budget',code:'paths',limit:1});
     expect(encodePathPacket([],{paths:0})).toMatchObject({kind:'ok',value:{count:0}});
     expect(() => encodePathPacket([['a\ud800']])).toThrow('Invalid decoded scope name');
-  });
-  it('rejects unknown layouts, statuses, short spans and failed arrays', () => {
-    const heap = new Uint8Array(256), view = new DataView(heap.buffer);
-    THEME_LAYOUT.forEach((word,i) => view.setUint32(4+i*4,word,true));
-    expect(() => validateThemeLayout(heap,4)).not.toThrow();
-    view.setUint32(8,28,true); expect(() => validateThemeLayout(heap,4)).toThrow();
-    expect(() => decodeThemeResult(heap,252,0)).toThrow();
-    expect(() => nativeFailure(5,120,0,{kind:'request'})).toThrow();
-    [1,2,117,12,0,0].forEach((word,i) => view.setUint32(4+i*4,word,true));
-    expect(decodeThemeResult(heap,4,1)).toMatchObject({kind:'budget',code:'output-bytes',limit:12});
-    view.setUint32(20,1,true); expect(() => decodeThemeResult(heap,4,1)).toThrow('Nonempty failed');
-    [1,0,0,0,1,64].forEach((word,i) => view.setUint32(4+i*4,word,true));
-    [0,1,0,0,0,0].forEach((word,i) => view.setUint32(64+i*4,word,true));
-    expect(() => decodeThemeMatch(heap,4)).toThrow('Invalid native theme partial');
   });
 });

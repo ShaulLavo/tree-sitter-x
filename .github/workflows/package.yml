@@ -1,7 +1,6 @@
 name: Package branch
 
-# Rebuilds the web-tree-sitter branch, the built npm package projects install from git, once CI
-# passes on master.
+# Rebuilds the web-tree-sitter and tree-sitter-scope-compat artifact branches once CI passes on master.
 on:
   workflow_run:
     workflows: [CI]
@@ -36,14 +35,21 @@ jobs:
         with:
           node-version: 26
           cache: npm
-          cache-dependency-path: lib/binding_web/package-lock.json
+          cache-dependency-path: |
+            lib/binding_web/package-lock.json
+            test/highlight-compat/package-lock.json
 
-      - name: Install dependencies
+      - name: Install web binding dependencies
         working-directory: lib/binding_web
         run: npm ci
 
-      - name: Build and push the package branch
+      - name: Install TypeScript compiler for scope-compat
+        working-directory: test/highlight-compat
+        run: npm ci
+
+      - name: Build and push the package branches
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           sh lib/binding_web/script/package-branch.sh --push
+          sh lib/scope-compat/script/package-branch.sh --push

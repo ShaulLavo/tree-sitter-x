@@ -7,7 +7,6 @@
 #include "../src/internal.h"
 
 extern const TSLanguage *tree_sitter_json(void);
-extern void sc_theme_tests(void);
 
 typedef struct {
   TSParser *parser;
@@ -813,7 +812,6 @@ int main(int argc, char **argv) {
   source_gap_validation();
   source_gap_eof();
   source_gap_late_unwind();
-  sc_theme_tests();
   composition();
   rejection();
   predicates();

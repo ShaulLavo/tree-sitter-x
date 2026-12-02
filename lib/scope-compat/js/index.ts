@@ -9,7 +9,6 @@ export type {
   CompileThemeOptions,
   FallbackHighlightOptions,
   HighlightOptions,
-  LocalInvalidation,
   PackDefinition,
   ResolveThemeOptions,
   ScopeCompatErrorReason,
@@ -17,10 +16,7 @@ export type {
   ScopeResult,
   ScopeSourceReader,
   ScopeWindow,
-  SessionChange,
-  SessionInvalidation,
   StyledResult,
-  TextEdit,
   TreeSitterBinding,
   TreeSitterCapture,
   TreeSitterCaptureRange,
@@ -36,9 +32,7 @@ export type {
   VscodeTokenSettings,
 } from './types.ts';
 export { ScopeCompat, ScopePack } from './runtime.ts';
-export { ScopeTheme, buildThemePacket, parseColorRgba } from './theme.ts';
-export type { CompiledThemePacket } from './theme.ts';
-export { ScopeHighlightSession } from './session.ts';
+export { ScopeTheme, parseColorRgba } from './theme.ts';
 export {
   ZED_PLUS_CAPTURE_MAP,
   highlightTreeWithFallback,

@@ -96,15 +96,11 @@ export interface HighlightOptions {
   readonly limits?: ScopeLimits;
 }
 
-/** Use independent attachments only when query matches cannot depend on sibling comments or decorators outside a declaration. */
-export type LocalInvalidation = boolean | 'independent-attachments';
-
 export interface PackDefinition {
   readonly languageId: string;
   readonly rootScope: string;
   readonly scopeSuffix: string;
   readonly query: string;
-  readonly localInvalidation?: LocalInvalidation;
 }
 
 export interface ScopeResult {
@@ -149,7 +145,6 @@ export interface VscodeThemeInput {
 }
 
 export interface CompileThemeOptions {
-  readonly maxPacketBytes?: number;
   readonly maxSteps?: number;
   readonly maxTrieNodes?: number;
   readonly maxContextRules?: number;
@@ -157,28 +152,8 @@ export interface CompileThemeOptions {
 }
 
 export interface ResolveThemeOptions {
-  readonly maxPacketBytes?: number;
   readonly maxSteps?: number;
   readonly maxOutputBytes?: number;
-}
-
-export interface TextEdit {
-  readonly from: number;
-  readonly to: number;
-  readonly insertLength: number;
-}
-
-export interface SessionChange {
-  readonly edits: readonly TextEdit[];
-  readonly changedRanges: readonly TreeSitterRange[];
-  readonly source?: string;
-}
-
-export interface SessionInvalidation {
-  readonly mode: 'local-range' | 'full-document';
-  readonly oldRange: { readonly from: number; readonly to: number };
-  readonly newRange: { readonly from: number; readonly to: number };
-  readonly sourceLength: number;
 }
 
 export interface FallbackHighlightOptions {
@@ -189,6 +164,13 @@ export interface FallbackHighlightOptions {
 }
 
 export type ScopeCompatErrorReason = 'unsupported' | 'budget' | 'invalid' | 'no-memory';
+
+function errorReason(status: number): ScopeCompatErrorReason {
+  if (status === 1) return 'unsupported';
+  if (status === 2) return 'budget';
+  if (status === 4) return 'no-memory';
+  return 'invalid';
+}
 
 export class ScopeCompatError extends Error {
   readonly status: number;
@@ -202,6 +184,6 @@ export class ScopeCompatError extends Error {
     this.status = status;
     this.detail = detail;
     this.value = value;
-    this.reason = status === 1 ? 'unsupported' : status === 2 ? 'budget' : status === 4 ? 'no-memory' : 'invalid';
+    this.reason = errorReason(status);
   }
 }

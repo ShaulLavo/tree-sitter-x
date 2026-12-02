@@ -1,41 +1,57 @@
 import { expect, it, vi } from 'vitest';
 import { context, acquisition, complete, acquired, reference } from './native-theme-presentation-controls.ts';
 import { Component } from '../src/native/component.ts';
+import { NativeTheme } from '../src/native/theme.ts';
 import type { ThemePresentation } from '../src/native/theme-presentation.ts';
 
-function onNativeCall(component: Component, operation: string, action: () => void) {
-  const call = component.call;
+function onThemeResolve(action: () => void) {
+  const original = NativeTheme.prototype.resolve;
   let fired = false;
-  const spy = vi.spyOn(component, 'call').mockImplementation((name, args = []) => {
-    const result = call.call(component, name, args);
-    if (name === operation && !fired) { fired = true; action(); }
+  const spy = vi.spyOn(NativeTheme.prototype, 'resolve').mockImplementation(function(this: NativeTheme, paths, options) {
+    const result = original.call(this, paths, options);
+    if (!fired) { fired = true; action(); }
     return result;
   });
   return { spy, fired: () => fired };
 }
-async function cleanup(current: Awaited<ReturnType<typeof context>>, hook: ReturnType<typeof onNativeCall> | undefined, pending?: ReturnType<ThemePresentation['select']>): Promise<void> {
+function onThemeLeaseRelease(action: () => void) {
+  const original = NativeTheme.prototype.retain;
+  let fired = false;
+  const spy = vi.spyOn(NativeTheme.prototype, 'retain').mockImplementation(function(this: NativeTheme) {
+    const lease = original.call(this);
+    return {
+      theme: lease.theme,
+      release: () => {
+        lease.release();
+        if (!fired) { fired = true; action(); }
+      },
+    };
+  });
+  return { spy, fired: () => fired };
+}
+async function cleanup(current: Awaited<ReturnType<typeof context>>, hook: { readonly spy: { mockRestore(): void } } | undefined, pending?: ReturnType<ThemePresentation['select']>): Promise<void> {
   try { if (pending) await pending; } finally { hook?.spy.mockRestore(); current.dispose(); }
 }
 
-it('independent review: detaching the last memo holder during another view native result deletion preserves that view', async () => {
-  const current = await context(), component = await Component.load();
-  let hook: ReturnType<typeof onNativeCall> | undefined;
+it('independent review: detaching the last memo holder during another view theme resolution preserves that view', async () => {
+  const current = await context();
+  let hook: ReturnType<typeof onThemeResolve> | undefined;
   try {
     complete(await current.presentation.select(current.view, acquisition()));
     const right = current.session.attachView({ from: 1, to: 2 }); current.session.flushOne();
-    hook = onNativeCall(component, 'scope_compat_theme_result_delete', () => current.session.detachView(current.view));
+    hook = onThemeResolve(() => current.session.detachView(current.view));
     complete(await current.presentation.select(right, acquisition('inheritance-changed')));
     expect(hook.fired()).toBe(true);
     const held = acquired(current, right); reference(held, current.owner.source, 'inheritance-changed'); held.release();
   } finally { await cleanup(current, hook); }
 });
 
-it('independent review: selecting during actual old compiled-theme deletion preserves the later request', async () => {
-  const current = await context(), component = await Component.load();
-  let hook: ReturnType<typeof onNativeCall> | undefined, next: ReturnType<ThemePresentation['select']> | undefined;
+it('independent review: selecting during actual old compiled-theme release preserves the later request', async () => {
+  const current = await context();
+  let hook: ReturnType<typeof onThemeLeaseRelease> | undefined, next: ReturnType<ThemePresentation['select']> | undefined;
   try {
+    hook = onThemeLeaseRelease(() => { next = current.presentation.select(current.view, acquisition('inheritance-changed')); });
     complete(await current.presentation.select(current.view, acquisition()));
-    hook = onNativeCall(component, 'scope_compat_theme_delete', () => { next = current.presentation.select(current.view, acquisition('inheritance-changed')); });
     const older = current.presentation.select(current.view, acquisition('empty-light'));
     expect((await older).kind).toBe('discarded'); expect(hook.fired()).toBe(true);
     if (!next) throw new Error('Reentry not armed');
@@ -51,7 +67,6 @@ it('independent review: one throwing presentation subscriber cannot interrupt cl
   const removeLater = current.session.onPresentationChange(later);
   removeFailure(); removeLater();
   complete(await current.presentation.select(current.view, acquisition()));
-  expect(component.liveAllocations()).toBeGreaterThan(baseline);
   for (const pack of current.packs.values()) pack.dispose();
   const removeThrow = current.session.onPresentationChange(() => { throw new Error('presentation observer'); });
   const removeFinal = current.session.onPresentationChange(later);
@@ -63,11 +78,10 @@ it('independent review: one throwing presentation subscriber cannot interrupt cl
   } finally { removeThrow(); removeFinal(); current.dispose(); }
 });
 
-it('finishes direct session disposal and all native releases before propagating subscriber errors', async () => {
+it('finishes direct session disposal and all releases before propagating subscriber errors', async () => {
   const component = await Component.load(), baseline = component.liveAllocations();
   const current = await context(), later = vi.fn();
   complete(await current.presentation.select(current.view, acquisition()));
-  expect(component.liveAllocations()).toBeGreaterThan(baseline);
   for (const pack of current.packs.values()) pack.dispose();
   const stop = current.session.onPresentationChange(() => { throw new Error('presentation observer'); });
   const remove = current.session.onPresentationChange(later);

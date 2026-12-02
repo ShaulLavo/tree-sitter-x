@@ -1,4 +1,5 @@
 import { foreign } from '../native/runtime.ts';
+import { NativeTheme } from '../native/theme.ts';
 import type { MeasurementContext } from './context.ts';
 import { Releases } from './context.ts';
 import { replaceMethod } from './observer.ts';
@@ -17,9 +18,13 @@ export function installSessionCallCounters(ctx: MeasurementContext) {
     }));
     releases.add(replaceMethod(ctx.component, 'call', original => function(this: unknown, ...args: unknown[]) {
       if (args[0] === 'scope_compat_run') counts.scopeCalls++;
-      if (args[0] === 'scope_compat_theme_new') counts.themeCompileCalls++;
-      if (args[0] === 'scope_compat_theme_resolve') counts.themeResolveCalls++;
       return Reflect.apply(original, this, args);
+    }));
+    releases.add(replaceMethod(NativeTheme, 'compile', original => function(this: unknown, ...args: unknown[]) {
+      counts.themeCompileCalls++; return Reflect.apply(original, this, args);
+    }));
+    releases.add(replaceMethod(NativeTheme.prototype, 'resolve', original => function(this: unknown, ...args: unknown[]) {
+      counts.themeResolveCalls++; return Reflect.apply(original, this, args);
     }));
     releases.add(replaceMethod(ctx.component, 'run', original => function(this: unknown, ...args: unknown[]) {
       const result: unknown = Reflect.apply(original, this, args);

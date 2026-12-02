@@ -6,6 +6,7 @@ import { vscodeRawTheme } from '../oracles/raw.ts';
 import { INPUT_DEFAULTS, NONE, attempt, cap, limits, reject } from './theme-contract.ts';
 import type { AcquiredInput, InputLimits, Location, NativeRule, Outcome, OutsideScore, Profile } from './theme-contract.ts';
 import { themePacket } from './theme-packet.ts';
+import type { ThemeRuleInput } from '../../../../lib/scope-compat/dist/theme.js';
 
 const snapshotBrand = Symbol('theme input snapshot'), normalizedBrand = Symbol('normalized theme');
 export interface InputSnapshot { readonly [snapshotBrand]: true; readonly acquisitionRevision: string }
@@ -24,6 +25,7 @@ interface Resource { readonly id: string; readonly bytes: Uint8Array; readonly d
 interface SnapshotData { readonly resources: readonly Resource[]; readonly bounds: InputLimits }
 const snapshots = new WeakMap<InputSnapshot,SnapshotData>();
 const packets = new WeakMap<NormalizedTheme,Uint8Array>();
+const ruleLists = new WeakMap<NormalizedTheme,readonly ThemeRuleInput[]>();
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8',{fatal:true});
 function hash(domain: string, fields: readonly (string | Uint8Array)[]): string {
   const digest = createHash('sha256');
@@ -293,15 +295,33 @@ function normalize(input: InputSnapshot, profile: Profile, targetIdentity: strin
     if (profile === 'raw' && source.settings.background !== undefined) palette.add(source.settings.background.toUpperCase());
   });
   if (profile === 'raw' && palette.size > 255) reject({kind:'unsupported',code:'raw-palette',location:resourceLocation(snapshot.resources.at(-1)?.id ?? '')});
-  const packet = themePacket(Array.from(builder.atoms.keys()),builder.rules,bounds.packetBytes);
+  const atomNames = Array.from(builder.atoms.keys());
+  const packet = themePacket(atomNames,builder.rules,bounds.packetBytes);
+  const rules: readonly ThemeRuleInput[] = Object.freeze(builder.rules.map(rule => Object.freeze({
+    tail: rule.tail === NONE ? null : atomNames[rule.tail],
+    contexts: Object.freeze(rule.contexts.map(edge => Object.freeze({ atom: atomNames[edge.atom], immediate: edge.immediate }))),
+    rule: rule.rule,
+    alternative: rule.alternative,
+    present: rule.present,
+    foreground: rule.foreground,
+    background: rule.background,
+    fontMask: rule.fontMask,
+  })));
   const packetDigest = hash('scope-compat/theme-packet-1',[packet]);
   const revision = hash('scope-compat/normalized-theme-2',[input.acquisitionRevision,profile,targetIdentity,'base-first-1',packet]);
   const result = Object.freeze({[normalizedBrand]:true,profile,contentRevision:revision,
     acquisitionRevision:input.acquisitionRevision,targetIdentity,normalizedPacketDigest:packetDigest} satisfies NormalizedTheme);
-  packets.set(result,packet); return result;
+  packets.set(result,packet);
+  ruleLists.set(result,rules);
+  return result;
 }
 export function normalizedPacket(input: NormalizedTheme): Uint8Array {
   const packet = packets.get(input);
   if (!packet) throw new Error('Unknown normalized theme');
   return packet.slice();
+}
+export function normalizedRules(input: NormalizedTheme): readonly ThemeRuleInput[] {
+  const rules = ruleLists.get(input);
+  if (!rules) throw new Error('Unknown normalized theme');
+  return rules;
 }

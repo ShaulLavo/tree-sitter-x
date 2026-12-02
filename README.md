@@ -9,9 +9,13 @@ same as upstream.
 - **No Emscripten.** The web version (`web-tree-sitter`) is built with plain clang from the WASI
   SDK. Same API, so it drops in for the original. Grammars built by the tree-sitter CLI load
   unchanged.
-- **Faster typing on big files.** New `TextBuffer`: keep a document's text inside the parser and
-  edit it in place. The parser reads it directly instead of asking JavaScript for text. On a 1 MB
-  markdown file, reparsing after a keystroke goes from 0.8 ms to 0.35 ms.
+- **Opt-in `TextBuffer` for small/medium contiguous files.** Keep a document's text inside the
+  parser and edit it in place so the parser reads it directly instead of asking JavaScript for text
+  (on a 1 MB Markdown file, reparsing after a keystroke goes from 0.8 ms to 0.35 ms). For large
+  multi-megabyte editor buffers (such as piece-table or rope editors), use `Parser.parse(callback)`
+  with chunked reads — and `highlightTreeWindow` sparse spans in `scope-compat` — instead of
+  `TextBuffer` to avoid contiguous `2 * length` Wasm linear-memory allocations and `O(N)` suffix
+  copies on edits.
 - **C extensions.** `loadExtension(wasm)` loads your own C code, built like a grammar, into
   the same memory as the parser. It can call tree-sitter's C API on trees directly, with no
   copying and no JavaScript in between. Fregat's markdown support uses this.

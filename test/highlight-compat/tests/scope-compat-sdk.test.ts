@@ -133,7 +133,6 @@ async function loadPackFromDisk(compat: ScopeCompat, binding: PublicBinding, lan
     rootScope: meta.rootScope,
     scopeSuffix: meta.scopeSuffix,
     query: queryParts.join('\n'),
-    localInvalidation: meta.localInvalidation,
   });
 }
 
@@ -213,7 +212,7 @@ async function verifyBundledTheme(compat: ScopeCompat, themeId: string, sample: 
 async function assertNoForbiddenImports(relativeDir: string, forbidden: RegExp): Promise<void> {
   const fullDir = resolve(repositoryRoot, relativeDir);
   const files = (await readdir(fullDir)).filter(name => /\.(?:[jt]s|d\.ts)$/.test(name));
-  expect(files.length).toBeGreaterThanOrEqual(8);
+  expect(files.length).toBeGreaterThanOrEqual(7);
   for (const file of files) {
     const text = await readFile(resolve(fullDir, file), 'utf8');
     expect(text, `${relativeDir}/${file}`).not.toMatch(forbidden);
@@ -252,12 +251,6 @@ function applyTreeEdit(
   state.tree.delete();
   state.tree = nextTree;
   return changedRanges;
-}
-
-function assertScopesMatchAtOffsets(actual: ScopeResult, expected: ScopeResult, length: number, step: number): void {
-  for (let offset = 0; offset < length; offset += step) {
-    expect(scopeAtOffset(actual, offset)).toEqual(scopeAtOffset(expected, offset));
-  }
 }
 
 function assertSameScopes(actual: ScopeResult, expected: ScopeResult): void {
@@ -304,12 +297,6 @@ const windowFixtures = {
 
 function fixtureWindows(source: string): ScopeWindow[] {
   return Array.from({ length: source.length }, (_, start) => ({ start, end: Math.min(source.length, start + 3) }));
-}
-
-function assertReferencedPathsOnly(result: ScopeResult): void {
-  const referenced = new Set<number>([0]);
-  for (let i = 2; i < result.segments.length; i += 3) referenced.add(result.segments[i]);
-  expect(referenced.size).toBe(result.paths.length);
 }
 
 describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-compat)', () => {
@@ -566,6 +553,7 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
       parser.delete();
       buffer.delete();
       pack.dispose();
+      compat.dispose();
     }
     expect(compat.liveAllocations()).toBe(beforeAllocs);
   });
@@ -583,7 +571,7 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     if (!tree) throw new Error('Parse returned null');
     try {
       expect(() => otherCompat.highlightTree(pack, tree, buffer)).toThrow('different ScopeCompat');
-      expect(() => otherCompat.createSession(pack)).toThrow('different ScopeCompat');
+      expect(() => otherCompat.highlightTreeWindow(pack, tree, source.length, (a, b) => source.slice(a, b))).toThrow('different ScopeCompat');
     } finally {
       tree.delete();
       parser.delete();
@@ -592,25 +580,23 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     }
   });
 
-  it('switches themes independently via native C matcher without re-scoping and matches raw TextMate oracle styles', async () => {
+  it('switches themes independently via cached JS matcher without re-scoping and matches raw TextMate oracle styles', async () => {
     const { binding, compat } = await loadSdk();
     const beforeAllocs = compat.liveAllocations();
     const pack = await loadPackFromDisk(compat, binding, 'typescript');
     const source = 'const value: string = "hello";\n// comment\nexport function run(x: number) { return x + 1; }\n';
-    const buffer = new binding.TextBuffer(source);
     const parser = new binding.Parser();
     parser.setLanguage(await loadLanguage(binding, 'typescript'));
-    const tree = parser.parse(buffer);
+    const tree = parser.parse(source);
     if (!tree) throw new Error('Parse returned null');
     const darkTheme = compat.compileTheme((await themeModule('github-dark-default')) as unknown as VscodeThemeInput);
     const lightTheme = compat.compileTheme((await themeModule('github-light-default')) as unknown as VscodeThemeInput);
-    const session = compat.createSession(pack);
-    const highlightSpy = vi.spyOn(compat, 'highlightTree');
+    const highlightSpy = vi.spyOn(compat, 'highlightTreeWindow');
     try {
-      session.update(tree, buffer);
+      const scopes = compat.highlightTreeWindow(pack, tree, source.length, (a, b) => source.slice(a, b));
       expect(highlightSpy).toHaveBeenCalledTimes(1);
-      const darkStyled = session.resolveTheme(darkTheme);
-      const lightStyled = session.resolveTheme(lightTheme);
+      const darkStyled = darkTheme.resolve(scopes);
+      const lightStyled = lightTheme.resolve(scopes);
       expect(highlightSpy).toHaveBeenCalledTimes(1);
       expect(darkStyled.defaultBackgroundRgba).not.toBe(lightStyled.defaultBackgroundRgba);
       expect(styleAtOffset(darkStyled, source.indexOf('const')).fg).not.toBe(styleAtOffset(lightStyled, source.indexOf('const')).fg);
@@ -618,7 +604,7 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
       const engine = await textmateEngine('upstream');
       const raw = await rawDocument(engine, { profileId: 'raw', languageId: 'typescript', source, themeIds: ORACLE_THEMES });
       if (raw.status !== 'complete') throw new Error(`Expected complete oracle result, got ${raw.status}`);
-      await verifyOracleThemes(compat, theme => session.resolveTheme(theme), source, raw.styles, [
+      await verifyOracleThemes(compat, theme => theme.resolve(scopes), source, raw.styles, [
         'const', '"hello"', '// comment', 'function', 'run', 'return',
       ]);
     } finally {
@@ -627,8 +613,8 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
       lightTheme.dispose();
       tree.delete();
       parser.delete();
-      buffer.delete();
       pack.dispose();
+      compat.dispose();
     }
     expect(compat.liveAllocations()).toBe(beforeAllocs);
   });
@@ -673,19 +659,19 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
         font: FONT_STYLE_ITALIC,
       });
       expect(() => overriddenDefault.resolve({
-        sourceLength: 0,
-        window: { start: 0, end: 0 },
-        segments: new Uint32Array(0),
-        paths: [],
-        scopes: [],
-      }, { maxPacketBytes: 1 })).toThrow(ScopeCompatError);
+        sourceLength: 1,
+        window: { start: 0, end: 1 },
+        segments: Uint32Array.from([0, 1, 1]),
+        paths: [[], [0]],
+        scopes: ['source.ts'],
+      }, { maxOutputBytes: 1 })).toThrow(ScopeCompatError);
     } finally {
       overriddenDefault.dispose();
     }
     expect(compat.liveAllocations()).toBe(beforeAllocs);
   });
 
-  it('performs local incremental invalidation without retaining unused paths, and falls back safely for custom packs', async () => {
+  it('re-highlights edited viewport windows cleanly via highlightTreeWindow without retaining stale paths', async () => {
     const { binding, compat } = await loadSdk();
     const pack = await loadPackFromDisk(compat, binding, 'typescript');
     const customPack = compat.compilePack(await loadLanguage(binding, 'typescript'), {
@@ -702,31 +688,35 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     const initialTree = parser.parse(buffer);
     if (!initialTree) throw new Error('Parse returned null');
     const state: EditState = { source: initialSource, tree: initialTree };
-    const session = compat.createSession(pack);
-    const customSession = compat.createSession(customPack);
     try {
-      const initial = session.update(state.tree, buffer);
-      customSession.update(state.tree, buffer);
-      expect(session.lastInvalidation?.mode).toBe('full-document');
-
       const pos = state.source.indexOf('return x + 40;') + 'return x + '.length;
-      const ranges1 = applyTreeEdit(binding, parser, buffer, state, pos, pos + 2, '"40"');
-      const inc1 = session.update(state.tree, buffer, { edits: [{ from: pos, to: pos + 2, insertLength: 4 }], changedRanges: ranges1, source: state.source });
-      expect(session.lastInvalidation?.mode).toBe('local-range');
+      const winStart = Math.max(0, pos - 120);
+      const winEnd = Math.min(state.source.length, pos + 120);
+      const initial = compat.highlightTreeWindow(pack, state.tree, state.source.length, (a, b) => state.source.slice(a, b), {
+        window: { start: winStart, end: winEnd },
+      });
+
+      applyTreeEdit(binding, parser, buffer, state, pos, pos + 2, '"40"');
+      const editedWindow = { start: winStart, end: Math.min(state.source.length, winEnd + 2) };
+      const inc1 = compat.highlightTreeWindow(pack, state.tree, state.source.length, (a, b) => state.source.slice(a, b), {
+        window: editedWindow,
+      });
       expect(scopeAtOffset(inc1, pos)).toContain('string.quoted.double.ts');
+      const customWin = compat.highlightTreeWindow(customPack, state.tree, state.source.length, (a, b) => state.source.slice(a, b), {
+        window: editedWindow,
+      });
+      expect(scopeAtOffset(customWin, state.source.indexOf('fn40'))).toContain('variable.other.readwrite.ts');
 
-      customSession.update(state.tree, buffer, { edits: [{ from: pos, to: pos + 2, insertLength: 4 }], changedRanges: ranges1, source: state.source });
-      expect(customSession.lastInvalidation?.mode).toBe('full-document');
-
-      const ranges2 = applyTreeEdit(binding, parser, buffer, state, pos, pos + 4, '40');
-      const inc2 = session.update(state.tree, buffer, { edits: [{ from: pos, to: pos + 4, insertLength: 2 }], changedRanges: ranges2, source: state.source });
-      expect(session.lastInvalidation?.mode).toBe('local-range');
-      const fresh = compat.highlightTree(pack, state.tree, buffer);
+      applyTreeEdit(binding, parser, buffer, state, pos, pos + 4, '40');
+      const restoredWindow = { start: winStart, end: winEnd };
+      const inc2 = compat.highlightTreeWindow(pack, state.tree, state.source.length, (a, b) => state.source.slice(a, b), {
+        window: restoredWindow,
+      });
+      const fresh = compat.highlightTree(pack, state.tree, buffer, { window: restoredWindow });
       expect(inc2.paths.length).toBeLessThanOrEqual(fresh.paths.length);
       expect(inc2.paths.length).toBeLessThanOrEqual(initial.paths.length);
-      assertReferencedPathsOnly(inc2);
       expect(inc2.paths.every(p => !p.some(id => inc2.scopes[id] === 'string.quoted.double.ts'))).toBe(true);
-      assertScopesMatchAtOffsets(inc2, fresh, state.source.length, 17);
+      assertSameScopes(inc2, fresh);
     } finally {
       state.tree.delete();
       parser.delete();
@@ -736,7 +726,7 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     }
   });
 
-  it('keeps a TypeScript edit local in a run of 500,000 comment siblings', async () => {
+  it('highlights a local viewport window after editing inside 500,000 comment siblings in O(viewport)', async () => {
     const { binding, compat } = await loadSdk();
     const pack = await loadPackFromDisk(compat, binding, 'typescript');
     const parser = new binding.Parser();
@@ -746,23 +736,18 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     const tree = parser.parse(buffer);
     if (!tree) throw new Error('Parse returned null');
     const state: EditState = { source, tree };
-    const session = compat.createSession(pack);
     try {
       expect(tree.rootNode.namedChildCount).toBe(500_000);
-      session.update(tree, buffer);
       const from = 3 * 250_000;
       const to = from + 2;
       const insert = 'const value = 42; //';
-      const changedRanges = applyTreeEdit(binding, parser, buffer, state, from, to, insert);
-      const updated = session.update(state.tree, buffer, {
-        edits: [{ from, to, insertLength: insert.length }], changedRanges, source: state.source,
-      });
-      const invalidation = session.lastInvalidation;
-      expect(invalidation?.mode).toBe('local-range');
-      expect(invalidation?.newRange.from).toBeGreaterThanOrEqual(from - 6);
-      expect(invalidation?.newRange.to).toBeLessThanOrEqual(from + insert.length + 6);
+      applyTreeEdit(binding, parser, buffer, state, from, to, insert);
+      const window = { start: from - 30, end: from + insert.length + 30 };
+      const readSlice = vi.fn((a: number, b: number) => state.source.slice(a, b));
+      const updated = compat.highlightTreeWindow(pack, state.tree, state.source.length, readSlice, { window });
+      expect(readSlice.mock.calls.every(([a, b]) => b - a <= 128)).toBe(true);
       expect(scopeAtOffset(updated, from + 'const value = '.length)).toContain('constant.numeric.decimal.ts');
-      assertSameScopes(updated, compat.highlightTree(pack, state.tree, buffer));
+      assertSameScopes(updated, compat.highlightTree(pack, state.tree, buffer, { window }));
     } finally {
       state.tree.delete();
       parser.delete();
@@ -771,14 +756,13 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     }
   }, 60_000);
 
-  it('invalidates an opted-in custom pack across comment siblings', async () => {
+  it('resolves cross-sibling predicate windows via sparse missing-span reads after editing a comment', async () => {
     const { binding, compat } = await loadSdk();
     const language = await loadLanguage(binding, 'typescript');
     const pack = compat.compilePack(language, {
       languageId: 'typescript',
       rootScope: 'source.ts',
       scopeSuffix: '.ts',
-      localInvalidation: true,
       query: '((program (comment) @_lead . (comment) . (comment) . (lexical_declaration) @keyword.control)\n (#eq? @_lead "// tag"))',
     });
     const padding = 'const padding = 0;\n'.repeat(14);
@@ -789,19 +773,22 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     const tree = parser.parse(buffer);
     if (!tree) throw new Error('Parse returned null');
     const state: EditState = { source, tree };
-    const session = compat.createSession(pack);
     try {
-      const before = session.update(tree, buffer);
-      expect(scopeAtOffset(before, source.indexOf('const target'))).toContain('keyword.control.ts');
+      const targetStart = source.indexOf('const target');
+      const targetEnd = targetStart + 'const target = 42;'.length;
+      const before = compat.highlightTreeWindow(pack, tree, state.source.length, (a, b) => state.source.slice(a, b), {
+        window: { start: targetStart, end: targetEnd },
+      });
+      expect(scopeAtOffset(before, targetStart)).toContain('keyword.control.ts');
       const from = source.indexOf('tag');
       const to = from + 3;
       const changedRanges = applyTreeEdit(binding, parser, buffer, state, from, to, 'nope');
       expect(changedRanges).toEqual([]);
-      const updated = session.update(state.tree, buffer, {
-        edits: [{ from, to, insertLength: 4 }], changedRanges, source: state.source,
+      const shiftedWindow = { start: targetStart + 1, end: targetEnd + 1 };
+      const updated = compat.highlightTreeWindow(pack, state.tree, state.source.length, (a, b) => state.source.slice(a, b), {
+        window: shiftedWindow,
       });
-      expect(session.lastInvalidation?.mode).toBe('local-range');
-      assertSameScopes(updated, compat.highlightTree(pack, state.tree, buffer));
+      assertSameScopes(updated, compat.highlightTree(pack, state.tree, buffer, { window: shiftedWindow }));
     } finally {
       state.tree.delete();
       parser.delete();
@@ -832,7 +819,7 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     ['multiline declaration', 'typescript', decoratedClass, '42', '"value"'],
     ['JSON object', 'json', `{"before":0,"target":{"value":42},"after":null,${'"padding":false,'.repeat(12)}"end":0}`, '42', '"value"'],
     ['JSON array', 'json', `[false,{"value":42},null,${'true,'.repeat(12)}0]`, '42', '"value"'],
-  ])('matches full scope resolution after editing a %s', async (_, languageId, source, target, insert) => {
+  ])('matches full scope resolution in a window after editing a %s', async (_, languageId, source, target, insert) => {
     const { binding, compat } = await loadSdk();
     const pack = await loadPackFromDisk(compat, binding, languageId);
     const buffer = new binding.TextBuffer(source);
@@ -841,17 +828,16 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
     const tree = parser.parse(buffer);
     if (!tree) throw new Error('Parse returned null');
     const state: EditState = { source, tree };
-    const session = compat.createSession(pack);
     try {
-      session.update(tree, buffer);
       const from = source.indexOf(target);
       const to = from + target.length;
-      const changedRanges = applyTreeEdit(binding, parser, buffer, state, from, to, insert);
-      const updated = session.update(state.tree, buffer, {
-        edits: [{ from, to, insertLength: insert.length }], changedRanges, source: state.source,
-      });
-      expect(session.lastInvalidation?.mode).toBe('local-range');
-      assertSameScopes(updated, compat.highlightTree(pack, state.tree, buffer));
+      applyTreeEdit(binding, parser, buffer, state, from, to, insert);
+      const window = {
+        start: Math.max(0, from - 64),
+        end: Math.min(state.source.length, from + insert.length + 64),
+      };
+      const updated = compat.highlightTreeWindow(pack, state.tree, state.source.length, (a, b) => state.source.slice(a, b), { window });
+      assertSameScopes(updated, compat.highlightTree(pack, state.tree, buffer, { window }));
     } finally {
       state.tree.delete();
       parser.delete();
@@ -1028,6 +1014,7 @@ describe('Phase 6 public zero-Shiki consumer SDK (@shaulavo/tree-sitter-scope-co
       fullBuf.delete();
       pack.dispose();
       pack.dispose();
+      compat.dispose();
     }
     expect(compat.liveAllocations()).toBe(beforeAllocs);
   });
