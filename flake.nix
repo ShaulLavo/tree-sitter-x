@@ -35,8 +35,6 @@
       };
       fixturesJson = lib.importJSON ./test/fixtures/fixtures.json;
 
-      npmDepsHash = "sha256-XeGrKPpel5XKUA63UjvteqyI5srifq3g54GjhvDEjlo=";
-
       # `tree-sitter build --wasm` searches TREE_SITTER_WASI_SDK_PATH for `clang`,
       # `wasm32-unknown-wasi-clang` or `wasm32-wasi-clang`. The nixpkgs wasi32
       # toolchain only ships the `wasm32-unknown-wasip1-` prefix, so alias one.
@@ -149,17 +147,6 @@
               '';
             };
 
-          wasm-test-grammars = pkgs.callPackage ./lib/binding_web/wasm-test-grammars.nix {
-            inherit src version;
-            inherit (self.packages.${system}) cli test-grammars;
-            wasi-sdk = wasiSdkFor pkgs;
-          };
-
-          web-tree-sitter = pkgs.callPackage ./lib/binding_web/package.nix {
-            inherit src version npmDepsHash;
-            inherit (self.packages.${system}) wasm-test-grammars;
-          };
-
           lib = pkgs.callPackage ./lib/package.nix {
             inherit src version;
           };
@@ -220,14 +207,15 @@
                 ${lib.getExe pkgs.cargo} fmt --all
                 echo "→ Nix..."
                 find . -name '*.nix' -exec ${lib.getExe pkgs.nixfmt} {} +
-                echo "→ Web (TypeScript/JavaScript)..."
-                cd lib/binding_web && ${pkgs.nodejs_22}/bin/npm install --silent && ${pkgs.nodejs_22}/bin/npm run lint:fix
-                cd ../..
+                echo "→ Web (TypeScript)..."
+                cd lib/binding_web
+                ${lib.getExe pkgs.bun} install --frozen-lockfile
+                ${lib.getExe pkgs.bun} run lint:fix
                 echo ""
                 echo "Formatting complete"
               ''
             );
-            meta.description = "Format all Rust and Nix code";
+            meta.description = "Format all Rust, Nix and web code";
           };
 
           lint = {
@@ -243,9 +231,10 @@
                 ${lib.getExe pkgs.cargo} clippy --workspace --all-targets -- -D warnings
                 echo "→ Checking Nix formatting..."
                 find . -name '*.nix' -exec ${lib.getExe pkgs.nixfmt} --check {} +
-                echo "→ Checking Web code..."
-                cd lib/binding_web && ${lib.getExe' pkgs.nodejs_22 "npm"} install --silent && ${lib.getExe' pkgs.nodejs_22 "npm"} run lint
-                cd ../..
+                echo "→ Linting web (TypeScript)..."
+                cd lib/binding_web
+                ${lib.getExe pkgs.bun} install --frozen-lockfile
+                ${lib.getExe pkgs.bun} run lint
                 echo ""
                 echo "Linting complete"
               ''
@@ -264,7 +253,6 @@
           inherit (self.packages.${system})
             cli
             lib
-            web-tree-sitter
             ;
 
           nix-fmt = pkgs.runCommand "nix-fmt-check" { } ''
@@ -314,27 +302,6 @@
 
             doCheck = false;
           };
-
-          web-lint = pkgs.buildNpmPackage {
-            inherit src version npmDepsHash;
-
-            pname = "web-tree-sitter-lint";
-
-            postPatch = ''
-              cp lib/binding_web/package{,-lock}.json .
-            '';
-
-            buildPhase = ''
-              cd lib/binding_web
-              npm run lint
-            '';
-
-            installPhase = ''
-              touch $out
-            '';
-
-            meta.description = "Lint check for web-tree-sitter TypeScript/JavaScript code";
-          };
         }
       );
 
@@ -364,6 +331,7 @@
               libclang
 
               nodejs_22
+              bun
               typescript
               emscripten
               binaryen
@@ -385,7 +353,6 @@
               echo "Packages:"
               echo "  nix build .#cli              - Build CLI tool"
               echo "  nix build .#lib              - Build C library"
-              echo "  nix build .#web-tree-sitter  - Build WASM bindings"
               echo "  nix build .#docs             - Build documentation"
               echo ""
               echo "Cross-compilation:"

@@ -169,8 +169,12 @@ jobs:
       uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
       with:
         node-version: 26
-        cache: npm
-        cache-dependency-path: lib/binding_web/package-lock.json
+
+    - name: Set up Bun
+      if: contains(matrix.features, 'wasm') && (matrix.run-wasm-test || !inputs.run-test)
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.4
 
     - name: Set up Rust
       if: ${{ !matrix.vm }}
@@ -391,7 +395,7 @@ jobs:
       shell: bash
       run: |
         cd lib/binding_web
-        npm ci
+        bun install --frozen-lockfile
         CJS=true npm run build
         CJS=true npm run build:debug
         npm run build

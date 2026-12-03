@@ -44,7 +44,7 @@ on:
       - 'flake.lock'
       - 'flake.nix'
       - 'package.json'
-      - 'package-lock.json'
+      - 'bun.lock'
       - 'knip.json'
       - '.jscpd.json'
       - '.jscpd-baseline.json'
@@ -171,11 +171,11 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 26
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            lib/binding_web/package-lock.json
-            test/highlight-compat/package-lock.json
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
 
       - name: Lint web files
         run: make lint-web
@@ -184,8 +184,8 @@ jobs:
         env:
           JSCPD_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD^1') }}
         run: |
-          npm ci
-          npm --prefix test/highlight-compat ci
+          bun install --frozen-lockfile
+          bun install --cwd test/highlight-compat --frozen-lockfile
           npm run check:unused
           npm run check:duplicates
 

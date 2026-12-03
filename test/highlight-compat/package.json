@@ -33,6 +33,7 @@
     "@shikijs/core": "4.4.3",
     "@shikijs/engine-oniguruma": "4.4.3",
     "@shikijs/langs": "4.4.3",
+    "@shikijs/primitive": "4.4.3",
     "@shikijs/themes": "4.4.3",
     "@shikijs/vscode-textmate": "10.0.2",
     "shiki": "4.4.3",
