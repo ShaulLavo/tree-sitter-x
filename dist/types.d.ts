@@ -19,7 +19,7 @@ export interface TreeSitterNode {
     firstNamedChildForIndex?(index: number): TreeSitterNode | null;
     walk?(): TreeSitterCursor;
 }
-export interface TreeSitterCursor {
+interface TreeSitterCursor {
     readonly nodeIsNamed: boolean;
     readonly nodeType: string;
     readonly startIndex: number;
@@ -149,3 +149,4 @@ export declare class ScopeCompatError extends Error {
     readonly reason: ScopeCompatErrorReason;
     constructor(message: string, status: number, detail: number, value?: number);
 }
+export {};

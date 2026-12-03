@@ -1,8 +1,8 @@
 import { ScopeCompatError } from "./types.js";
 export const NONE = 0xffffffff;
 export const NEED_SPANS = 5;
-export const MAX_MISSING_SPANS = 256;
-export const MAX_MISSING_UNITS = 32_768;
+const MAX_MISSING_SPANS = 256;
+const MAX_MISSING_UNITS = 32_768;
 export const SCOPE_SPAN_BYTES = 12;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const diagnosticDecoder = new TextDecoder('utf-8', { fatal: false });
@@ -42,7 +42,7 @@ export function checkSourceSpan(heap, pointer, length) {
         throw new RangeError('Invalid UTF-16 source span');
     }
 }
-export function readU32Words(heap, pointer, count) {
+function readU32Words(heap, pointer, count) {
     checkSpan(heap, pointer, count, 4, 4);
     return new Uint32Array(heap.buffer, heap.byteOffset + pointer, count);
 }

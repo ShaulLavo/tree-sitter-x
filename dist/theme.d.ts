@@ -1,8 +1,9 @@
 import type { CompileThemeOptions, ResolveThemeOptions, ScopeResult, StyledResult, VscodeThemeInput } from './types.ts';
-export interface ThemeContextEdge {
+interface ThemeContextEdge {
     readonly atom: string;
     readonly immediate: boolean;
 }
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export interface ThemeRuleInput {
     readonly tail: string | null;
     readonly contexts: readonly ThemeContextEdge[];
@@ -13,7 +14,7 @@ export interface ThemeRuleInput {
     readonly background: number;
     readonly fontMask: number;
 }
-export interface ThemeMatchRecord {
+interface ThemeMatchRecord {
     readonly present: number;
     readonly foreground: number;
     readonly background: number;
@@ -21,7 +22,7 @@ export interface ThemeMatchRecord {
     readonly rule: number;
     readonly alternative: number;
 }
-export interface ThemeEffectiveStyle {
+interface ThemeEffectiveStyle {
     readonly foreground: number;
     readonly background: number;
     readonly fontMask: number;
@@ -42,8 +43,11 @@ export interface CompiledThemeTrie {
     readonly defaults: ThemeEffectiveStyle;
 }
 export declare function parseColorRgba(value: string): number;
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export declare function compileThemeRules(inputRules: readonly ThemeRuleInput[], options?: CompileThemeOptions): CompiledThemeTrie;
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export declare function matchThemeStep(trie: CompiledThemeTrie, scopeName: string, parentNames: readonly string[], parentLength: number, maxSteps?: number): ThemeMatchRecord;
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export declare function resolveThemePathTree(trie: CompiledThemeTrie, parents: readonly number[], scopeNames: readonly string[], options?: ResolveThemeOptions): readonly ThemeEffectiveStyle[];
 export declare class ScopeTheme {
     #private;

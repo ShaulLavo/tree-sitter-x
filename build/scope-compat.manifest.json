@@ -49,7 +49,7 @@
     },
     {
       "path": "crates/xtask/src/bump.rs",
-      "sha256": "1a65dcb6820b0755cf1c7c89c4a73bde203d374285ddb73225a77625009c6f91"
+      "sha256": "0818a982113909762d19ccb3506adb19c208d4f32117dea00b15347809956092"
     },
     {
       "path": "crates/xtask/src/check_regex_error_kinds.rs",
@@ -77,7 +77,7 @@
     },
     {
       "path": "crates/xtask/src/test.rs",
-      "sha256": "9fa40a9b9d9ab6bfcda807b8362fa29004622e138bfc032d852fa0c2a7e43714"
+      "sha256": "33a57d33242af3934469f4f2101d983cfb173125d54023f23c635978dd7b8ee5"
     },
     {
       "path": "crates/xtask/src/test_schema.rs",

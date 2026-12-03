@@ -287,6 +287,7 @@ function insertTailRule(root, rule, counters) {
     }
     insertContextCandidate(node, rule, depth, counters);
 }
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export function compileThemeRules(inputRules, options) {
     const maxSteps = options?.maxSteps ?? DEFAULT_COMPILE_STEPS;
     const maxTrieNodes = options?.maxTrieNodes ?? DEFAULT_TRIE_NODES;
@@ -347,6 +348,7 @@ function findMatchingNode(root, scopeName, budget) {
     }
     return node;
 }
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export function matchThemeStep(trie, scopeName, parentNames, parentLength, maxSteps = DEFAULT_RESOLVE_STEPS) {
     const budget = { steps: 0, limit: maxSteps, detail: 116 };
     return matchThemeStepWithBudget(trie, scopeName, parentNames, parentLength, budget);
@@ -373,6 +375,7 @@ function checkThemeOutputSize(nodes, maxOutputBytes) {
         throw new ScopeCompatError(`Theme output limit exceeded (${maxOutputBytes})`, 2, 117, maxOutputBytes);
     }
 }
+/** @testonly Imported by test/highlight-compat via dist/theme.js. */
 export function resolveThemePathTree(trie, parents, scopeNames, options) {
     const count = parents.length;
     const maxOutputBytes = options?.maxOutputBytes ?? DEFAULT_OUTPUT_BYTES;
