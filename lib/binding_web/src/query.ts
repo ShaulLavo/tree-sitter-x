@@ -1262,13 +1262,11 @@ export class Query {
     if (mask !== null) {
       C.HEAPU32[transferWord + 6] = mask[0];
       C.HEAPU32[transferWord + 7] = mask[1];
+    } else {
+      C.HEAPU32[transferWord + 6] = mode === 'captureRanges' ? 1 : 0;
     }
 
-    C[mode === 'captures'
-      ? '_ts_query_captures_wasm'
-      : mode === 'captureRanges'
-        ? '_ts_query_capture_ranges_wasm'
-        : '_ts_query_matches_wasm'](
+    C[mode === 'captures' ? '_ts_query_captures_wasm' : '_ts_query_matches_wasm'](
       this[0],
       node.tree[0],
       startPosition.row,
