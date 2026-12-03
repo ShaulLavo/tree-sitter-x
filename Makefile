@@ -133,7 +133,7 @@ lint:
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 lint-web:
-	npm --prefix lib/binding_web ci
+	cd lib/binding_web && bun install --frozen-lockfile
 	npm --prefix lib/binding_web run lint
 
 lint-toml:

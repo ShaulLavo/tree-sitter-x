@@ -89,7 +89,6 @@ fn tag_next_version(next_version: &Version) -> Result<()> {
             "flake.nix",
             "crates/cli/Cargo.toml",
             "crates/cli/npm/package.json",
-            "crates/cli/npm/package-lock.json",
             "crates/config/Cargo.toml",
             "crates/highlight/Cargo.toml",
             "crates/loader/Cargo.toml",
@@ -97,7 +96,6 @@ fn tag_next_version(next_version: &Version) -> Result<()> {
             "CMakeLists.txt",
             "lib/Cargo.toml",
             "lib/binding_web/package.json",
-            "lib/binding_web/package-lock.json",
         ],
     )?;
 
@@ -239,24 +237,6 @@ fn update_npm(next_version: &Version) -> Result<()> {
         let package_json = serde_json::to_string_pretty(&package_json)? + "\n";
 
         std::fs::write(package_json_path, package_json)?;
-
-        let Ok(cmd) = std::process::Command::new("npm")
-            .arg("install")
-            .arg("--package-lock-only")
-            .arg("--ignore-scripts")
-            .current_dir(npm_path)
-            .output()
-        else {
-            return Ok(()); // npm is not `executable`, ignore
-        };
-
-        if !cmd.status.success() {
-            let stderr = String::from_utf8_lossy(&cmd.stderr);
-            return Err(anyhow!(
-                "Failed to run `npm install` in {}:\n{stderr}",
-                npm_path.display()
-            ));
-        }
     }
 
     Ok(())

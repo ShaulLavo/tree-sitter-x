@@ -1,12 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
 
-it('pins the same exact Node runtime in package, lock metadata and CI', () => {
+it('pins the same exact Node runtime in package and CI', () => {
   const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { engines: { node: string } }
-  const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8')) as { packages: { '': { engines: { node: string } } } }
   const workflow = readFileSync(new URL('../../../.github/workflows/highlight-compat.yml', import.meta.url), 'utf8')
   expect(packageJson.engines.node).toBe('26.12.1')
-  expect(lock.packages[''].engines.node).toBe(packageJson.engines.node)
   expect(workflow.match(/node-version: (\S+)/)?.[1]).toBe(packageJson.engines.node)
 })
 

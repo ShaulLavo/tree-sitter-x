@@ -323,7 +323,7 @@ export function collectionIdentity() {
     need(hash(readFileSync(resolve(ROOT, 'lib/scope-compat/packs', path))) === digest, 'Changed frozen pack bytes')
     return [path, digest]
   })
-  const paths = ['test/highlight-compat/src', 'test/highlight-compat/package.json', 'test/highlight-compat/package-lock.json', 'lib/binding_web/src', 'lib/scope-compat/src', 'lib/scope-compat/include']
+  const paths = ['test/highlight-compat/src', 'test/highlight-compat/package.json', 'test/highlight-compat/bun.lock', 'lib/binding_web/src', 'lib/scope-compat/src', 'lib/scope-compat/include']
   const files = git('ls-files', '-z', '--', ...paths).split('\0').filter(Boolean)
   need(files.length > 0, 'Missing implementation inventory')
   need(!git('status', '--porcelain', '--untracked-files=all', '--', ...paths), 'Collection requires committed frozen implementation')

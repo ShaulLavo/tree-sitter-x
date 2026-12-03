@@ -18,9 +18,10 @@ jobs:
       - uses: actions/setup-node@v7.0.0
         with:
           node-version: 26
-          cache: npm
-          cache-dependency-path: lib/binding_web/package-lock.json
-      - run: npm ci
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
       - name: Build package declarations
         run: npm run build:dts
       - name: Check packed npm and git consumer declarations
@@ -32,5 +33,6 @@ jobs:
           tar xzf "$work"/*.tgz -C "$work"
           node script/check-package-types.ts "$work/package"
           node script/git-package-manifest.ts "$work/package/package.json"
-          npm install --prefix "$work/compiler" --no-save --ignore-scripts typescript@7.0.2
+          mkdir "$work/compiler" && echo '{}' > "$work/compiler/package.json"
+          bun add --cwd "$work/compiler" --ignore-scripts typescript@7.0.2
           node script/check-package-types.ts "$work/package" "$work/compiler/node_modules/typescript/bin/tsc"

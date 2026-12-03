@@ -11,7 +11,7 @@ Contributors to Tree-sitter should abide by the [Contributor Covenant][covenant]
 To make changes to Web-tree-sitter, you should have:
 
 1. A [Rust toolchain][rust], for running the xtasks necessary to build the library.
-2. Node.js 26+ and NPM (or an equivalent package manager).
+2. Node.js 26+ and Bun, which installs the dependencies from `bun.lock`.
 3. Nothing else: `cargo xtask build-wasm` compiles the library with clang from the [WASI SDK][wasi-sdk] and optimizes it
 with binaryen's `wasm-opt`, downloading both on first use (or set `TREE_SITTER_WASI_SDK_PATH` and
 `TREE_SITTER_BINARYEN_PATH`).
@@ -28,7 +28,7 @@ cd tree-sitter/lib/binding_web
 Install the necessary dependencies:
 
 ```sh
-npm install
+bun install --frozen-lockfile
 ```
 
 Build the library:

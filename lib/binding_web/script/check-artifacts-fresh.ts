@@ -6,7 +6,7 @@ const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 
 const inputFiles = [
   'package.json',
-  'package-lock.json',
+  'bun.lock',
   'tsconfig.json',
   'lib/tree-sitter.c',
   'lib/exports.txt',
