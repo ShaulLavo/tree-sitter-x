@@ -5,9 +5,9 @@ Build the existing runtime, scope component and web binding, then install the ha
 ```sh
 cargo xtask build-wasm
 cargo xtask build-scope-compat
-npm --prefix lib/binding_web ci
+bun install --cwd lib/binding_web --frozen-lockfile
 npm --prefix lib/binding_web run build:ts
-npm --prefix test/highlight-compat ci
+bun install --cwd test/highlight-compat --frozen-lockfile
 ```
 
 Commit and freeze the implementation before collecting. The command rejects dirty implementation files, changed frozen packs and changed installed theme assets. It requires an explicit partition, retained reference directory and new or empty output directory:

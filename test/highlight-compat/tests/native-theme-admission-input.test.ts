@@ -52,7 +52,7 @@ function field(value: Observation['trace'][number]['partial']['foreground']) {
 }
 
 it('pins the corrected independent supplement and authored admission authority', () => {
-  expect(suite.identity).toBe('63dc83bebd32bd4581de5cbc7416e799cd2ec07ee1c50453a51d93b07397bef0')
+  expect(suite.identity).toBe('1e93f1eb3ae5c733a3eb92753a43310b871a156abc193c870482ea7855ee2dda')
   expect(suite.fixtures).toHaveLength(132)
   expect(new Set(suite.fixtures.map(fixture => fixture.input.contract.authority))).toEqual(new Set(['authored-design-010-parent-amendment/2026-11-08']))
 })

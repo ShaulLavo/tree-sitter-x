@@ -251,7 +251,7 @@ export function admissionTargets(): Json {
   const extra = Object.fromEntries(paths.map(name => [name, sha256(readFileSync(require.resolve(name)))]))
   assert.equal(extra['@shikijs/primitive'], '65cd5db33752ccfa81e681be14e4a9e8d63faec2c7e4aace8776f383efe3fb66')
   return json({ ...nativeThemeTargets(), normalizers: extra, productProfile: sha256(readFileSync(new URL('../../../manifest/product-profile.json', import.meta.url))),
-    lockfile: sha256(readFileSync(new URL('../../../package-lock.json', import.meta.url))), rawAdapter: sha256(readFileSync(new URL('../raw.ts', import.meta.url))) })
+    lockfile: sha256(readFileSync(new URL('../../../bun.lock', import.meta.url))), rawAdapter: sha256(readFileSync(new URL('../raw.ts', import.meta.url))) })
 }
 
 export async function generateAdmissionSuite(sourceInputs: Readonly<Record<string, string>>): Promise<AdmissionSuite> {

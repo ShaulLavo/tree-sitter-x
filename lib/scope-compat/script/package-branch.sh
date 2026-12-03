@@ -14,12 +14,12 @@ trap 'git worktree remove --force "$work/branch" 2>/dev/null || true; rm -rf "$w
 cargo xtask build-scope-compat
 
 tsc_bin=""
-if [ -x "$repo_root/test/highlight-compat/node_modules/.bin/tsc" ]; then
-  tsc_bin="$repo_root/test/highlight-compat/node_modules/.bin/tsc"
+if [ -x "$repo_root/lib/binding_web/node_modules/.bin/tsc" ]; then
+  tsc_bin="$repo_root/lib/binding_web/node_modules/.bin/tsc"
 elif command -v tsc >/dev/null 2>&1; then
   tsc_bin=$(command -v tsc)
 else
-  echo "tsc not found; run npm ci in test/highlight-compat or install TypeScript 5.8+" >&2
+  echo "tsc not found; run bun install --frozen-lockfile in lib/binding_web or install TypeScript 5.8+" >&2
   exit 1
 fi
 

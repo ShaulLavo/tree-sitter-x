@@ -49,7 +49,7 @@ function setTime(file: string, time: Date) {
 
 function fixture() {
   const pkg = join(scratch, 'lib/binding_web');
-  for (const relative of ['src', 'script', 'tsconfig.json', 'package.json', 'package-lock.json', 'lib/tree-sitter.c', 'lib/exports.txt', 'lib/extra-exports.txt', 'lib/wasm-memory.d.ts', 'lib/web-tree-sitter.d.ts', '../src', '../include', '../../crates/xtask/src/build_wasm.rs', '../../crates/loader/wasi-sdk-version', '../../crates/loader/binaryen-version']) {
+  for (const relative of ['src', 'script', 'tsconfig.json', 'package.json', 'bun.lock', 'lib/tree-sitter.c', 'lib/exports.txt', 'lib/extra-exports.txt', 'lib/wasm-memory.d.ts', 'lib/web-tree-sitter.d.ts', '../src', '../include', '../../crates/xtask/src/build_wasm.rs', '../../crates/loader/wasi-sdk-version', '../../crates/loader/binaryen-version']) {
     const target = join(pkg, relative);
     mkdirSync(dirname(target), { recursive: true });
     cpSync(join(web, relative), target, { recursive: true });

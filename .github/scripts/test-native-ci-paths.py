@@ -27,7 +27,7 @@ class NativeCIPathsTest(unittest.TestCase):
     def test_unrelated_paths(self):
         paths = [
             "test/highlight-compat/src/comparator.ts",
-            "test/highlight-compat/package-lock.json",
+            "test/highlight-compat/bun.lock",
             "test/highlight-compat/README.md",
             ".github/workflows/highlight-compat.yml",
             "docs/plans/textmate-scope-compatibility.md",
@@ -54,7 +54,7 @@ class NativeCIPathsTest(unittest.TestCase):
         paths = [
             "lib/src/parser.c",
             "lib/binding_rust/README.md",
-            "lib/binding_web/package-lock.json",
+            "lib/binding_web/bun.lock",
             "crates/cli/src/main.rs",
             "crates/highlight/README.md",
             "crates/xtask/src/test.rs",

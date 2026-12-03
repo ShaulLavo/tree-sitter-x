@@ -6290,9 +6290,12 @@ fn test_query_execution_with_timeout() {
     let tree = parser.parse(&source_code, None).unwrap();
 
     let query = Query::new(&language, "(function_declaration) @function").unwrap();
-    let start_time = std::time::Instant::now();
+    // Stop after 10 progress checks rather than a wall-clock deadline, so the outcome doesn't
+    // depend on machine speed.
+    let mut calls = 0;
     let mut progress_callback = |_: &QueryCursorState| {
-        if start_time.elapsed().as_micros() > 1000 {
+        calls += 1;
+        if calls == 10 {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -6307,6 +6310,7 @@ fn test_query_execution_with_timeout() {
             QueryCursorOptions::new().progress_callback(&mut progress_callback),
         )
         .count();
+    assert_eq!(calls, 10);
     assert!(matches < count);
 
     let matches = cursor

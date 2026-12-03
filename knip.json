@@ -54,7 +54,8 @@
         "tests/**/*.ts",
         "manifest/**/*.{js,mjs,ts}"
       ],
-      "ignoreBinaries": ["mkfifo"]
+      "ignoreBinaries": ["mkfifo"],
+      "ignoreDependencies": ["@shikijs/primitive"]
     },
     "crates/cli/eslint": {
       "project": [
