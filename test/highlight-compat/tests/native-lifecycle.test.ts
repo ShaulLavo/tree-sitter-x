@@ -2,16 +2,15 @@ import { it, expect } from 'vitest';
 import { PilotDocument } from '../src/native/owner.ts';
 import { ScopeSession, DEFAULT_SCOPE_LIMITS } from '../src/native/incremental.ts';
 import { loadLanguagePack } from '../src/native/packs.ts';
-import { beforeAll, afterAll } from 'vitest';
-import { readFile } from 'node:fs/promises';
 import { Component } from '../src/native/component.ts';
-import { Runtime, foreign, invoke, release } from '../src/native/runtime.ts';
+import { Runtime, foreign, release } from '../src/native/runtime.ts';
 import type { Foreign } from '../src/native/runtime.ts';
 import { MarkdownPilotDocument } from '../src/native/markdown.ts';
 import { MarkdownResolver } from '../src/native/markdown-resolver.ts';
 import { observeRuntimeAllocations } from './native-markdown-observer.ts';
 import { decodedSnapshot } from '../src/native/scope-output.ts';
 import { baselineScopes } from '../src/baselines/run.ts';
+import { useScopeTestObserver } from './native-observer-hooks.ts';
 
 it('shares full output across two viewports and releases last detach without closing the owner', async () => {
   const pack = await loadLanguagePack('json'), owner = await PilotDocument.open('json', '[1,2]');
@@ -39,13 +38,7 @@ it('drops edited output and never publishes canceled or over-budget output', asy
 });
 
 
-const allocations = observeRuntimeAllocations();
-let observer: Foreign;
-beforeAll(async () => {
-observer = await (await Runtime.load()).extension(new WebAssembly.Module(await readFile(new URL('../../../lib/scope-compat/build/scope-test-observer.wasm', import.meta.url))));
-invoke(observer, 'scope_test_install');
-});
-afterAll(() => { try { if (observer) invoke(observer, 'scope_test_reset'); } finally { allocations.restore(); } });
+const allocations = useScopeTestObserver(observeRuntimeAllocations());
 
 it('arms exact-engine allocator controls and returns to baseline through 1000 edit/view/fence cycles', async () => {
   const component = await Component.load(), runtime = await Runtime.load();

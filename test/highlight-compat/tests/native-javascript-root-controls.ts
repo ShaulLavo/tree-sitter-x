@@ -36,12 +36,6 @@ export function intervals(pack: NativePack, result: DecodedResult) {
   }));
 }
 
-export function pathAt(pack: NativePack, result: DecodedResult, offset: number): readonly string[] {
-  const row = intervals(pack, result).find(row => row.from <= offset && row.to > offset);
-  if (!row) throw new Error(`Missing unit at ${offset}`);
-  return row.scopes;
-}
-
 export function clip(pack: NativePack, owner: PilotDocument, full: DecodedResult, window: Window): void {
   const expected = intervals(pack, full).filter(row => row.from < window.end && row.to > window.start)
     .map(row => ({ ...row, from: Math.max(row.from, window.start), to: Math.min(row.to, window.end) }));

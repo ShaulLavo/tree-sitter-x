@@ -1,4 +1,16 @@
+import { readFile } from 'node:fs/promises';
 import { address } from '../src/native/decode.ts';
+import { invoke } from '../src/native/runtime.ts';
+import type { Foreign, Runtime } from '../src/native/runtime.ts';
+
+const SCOPE_TEST_OBSERVER = new URL('../../../lib/scope-compat/build/scope-test-observer.wasm', import.meta.url);
+
+/** Loads the scope-compat allocator observer into `runtime` and arms it; pair with `invoke(observer, 'scope_test_reset')`. */
+export async function installScopeTestObserver(runtime: Runtime): Promise<Foreign> {
+  const observer = await runtime.extension(new WebAssembly.Module(await readFile(SCOPE_TEST_OBSERVER)));
+  invoke(observer, 'scope_test_install');
+  return observer;
+}
 
 type AllocatorWrapper = (
   exports: Record<string, unknown>,

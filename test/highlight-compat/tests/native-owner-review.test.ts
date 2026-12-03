@@ -1,18 +1,10 @@
-import { afterAll, beforeAll, expect, it } from 'vitest';
-import { readFile } from 'node:fs/promises';
+import { expect, it } from 'vitest';
 import { PilotDocument } from '../src/native/owner.ts';
 import { MarkdownPilotDocument } from '../src/native/markdown.ts';
-import { Runtime, invoke } from '../src/native/runtime.ts';
-import type { Foreign } from '../src/native/runtime.ts';
 import { observeRuntimeAllocations } from './native-markdown-observer.ts';
+import { useScopeTestObserver } from './native-observer-hooks.ts';
 
-const allocations = observeRuntimeAllocations();
-let observer: Foreign;
-beforeAll(async () => {
-  observer = await (await Runtime.load()).extension(new WebAssembly.Module(await readFile(new URL('../../../lib/scope-compat/build/scope-test-observer.wasm', import.meta.url))));
-  invoke(observer, 'scope_test_install');
-});
-afterAll(() => { try { if (observer) invoke(observer, 'scope_test_reset'); } finally { allocations.restore(); } });
+const allocations = useScopeTestObserver(observeRuntimeAllocations());
 
 async function openOwner(kind: string, source: string): Promise<PilotDocument | MarkdownPilotDocument> {
   return kind === 'markdown' ? MarkdownPilotDocument.open(source) : PilotDocument.open('json', source);

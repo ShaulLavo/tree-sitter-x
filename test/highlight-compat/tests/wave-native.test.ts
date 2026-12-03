@@ -1,20 +1,12 @@
-import { readFileSync } from 'node:fs'
-import { afterAll, beforeAll, expect, it } from 'vitest'
+import { expect, it } from 'vitest'
 import { collectNativeWaveDocument, parseNativeWaveAnswer, wavePolicy } from '../src/native/wave-document.ts'
 import { readJsJsxSplit, materializeJsJsxRows } from '../src/fixtures/js-jsx-wave.ts'
 import { readWaveSource, same } from '../src/wave-collection.ts'
-import { Runtime, foreign, invoke } from '../src/native/runtime.ts'
+import { Runtime, foreign } from '../src/native/runtime.ts'
 import { Component } from '../src/native/component.ts'
 import { observeRuntimeAllocations } from './native-markdown-observer.ts'
-import type { Foreign } from '../src/native/runtime.ts'
-const allocations = observeRuntimeAllocations()
-let coreObserver: Foreign | undefined
-beforeAll(async () => {
-  const runtime = await Runtime.load()
-  coreObserver = await runtime.extension(new WebAssembly.Module(readFileSync(new URL('../../../lib/scope-compat/build/scope-test-observer.wasm', import.meta.url))))
-  invoke(coreObserver, 'scope_test_install')
-})
-afterAll(() => { try { if (coreObserver) invoke(coreObserver, 'scope_test_reset') } finally { allocations.restore() } })
+import { useScopeTestObserver } from './native-observer-hooks.ts'
+const allocations = useScopeTestObserver(observeRuntimeAllocations())
 const intake = readJsJsxSplit('development')
 const declarations = materializeJsJsxRows(intake).scopeRows
 function request(language: 'javascript' | 'jsx', lane: string, profile: 'raw' | 'product' = 'product', all = false) {

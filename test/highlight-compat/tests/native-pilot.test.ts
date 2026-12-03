@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { address, decodeExplain, decodeResult, nativeString, validateLayout, sourceSpan } from '../src/native/decode.ts';
 import { PilotDocument } from '../src/native/owner.ts';
@@ -13,15 +13,9 @@ import { baselineScopes } from '../src/baselines/run.ts';
 import { observeRuntimeAllocations } from './native-observer.ts';
 import { fixtures } from '../src/fixtures/registry.ts';
 import { originalFixtures } from '../src/original-fixtures.ts';
+import { useScopeTestObserver } from './native-observer-hooks.ts';
 
-const allocations = observeRuntimeAllocations();
-let observer: Foreign;
-beforeAll(async () => {
-  const runtime = await Runtime.load();
-  observer = await runtime.extension(new WebAssembly.Module(await readFile(new URL('../../../lib/scope-compat/build/scope-test-observer.wasm',import.meta.url))));
-  invoke(observer,'scope_test_install');
-});
-afterAll(() => { try { if(observer) invoke(observer,'scope_test_reset'); } finally { allocations.restore(); } });
+const allocations = useScopeTestObserver(observeRuntimeAllocations());
 
 function resultHeap(): Uint8Array {
   const heap = new Uint8Array(256), words = new Uint32Array(heap.buffer);

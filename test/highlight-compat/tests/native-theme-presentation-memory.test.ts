@@ -1,22 +1,14 @@
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { readFile } from 'node:fs/promises';
+import { expect, it, vi } from 'vitest';
 import { acquired, context, reference, theme } from './native-theme-presentation-controls.ts';
 import { Component } from '../src/native/component.ts';
 import { ScopeSession, DEFAULT_SCOPE_LIMITS } from '../src/native/incremental.ts';
 import { NativeTheme } from '../src/native/theme.ts';
 import { ThemePresentation } from '../src/native/theme-presentation.ts';
-import { Runtime, invoke } from '../src/native/runtime.ts';
-import type { Foreign } from '../src/native/runtime.ts';
 import { observeRuntimeAllocations } from './native-markdown-observer.ts';
 import * as packet from '../src/native/theme-packet.ts';
+import { useScopeTestObserver } from './native-observer-hooks.ts';
 
-const allocations = observeRuntimeAllocations();
-let observer: Foreign;
-beforeAll(async () => {
-  observer = await (await Runtime.load()).extension(new WebAssembly.Module(await readFile(new URL('../../../lib/scope-compat/build/scope-test-observer.wasm', import.meta.url))));
-  invoke(observer, 'scope_test_install');
-});
-afterAll(() => { try { if (observer) invoke(observer, 'scope_test_reset'); } finally { allocations.restore(); } });
+const allocations = useScopeTestObserver(observeRuntimeAllocations());
 
 it('shares one encoding and memo for two views, then keeps a retained dictionary alive after both detach', async () => {
   const current = await context(), component = await Component.load(), native = component.liveAllocations();
