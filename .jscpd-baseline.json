@@ -94,7 +94,7 @@
     "3ee8bb4de14e7ddc": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) lib/binding_rust/lib.rs:1133-1157 and 1373-1397; consolidating would fork it from upstream sync",
     "3efbe08bedc2b1dd": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/cli/src/tests/query_test.rs:2781-2804 and 2815-2837; consolidating would fork it from upstream sync",
     "49c2478ed1ba829e": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) lib/binding_rust/lib.rs:993-1026 and 1122-1155; consolidating would fork it from upstream sync",
-    "4b97e4047aaf3e23": "Pre-existing clone in crates/loader/src/loader.rs:1639-1671 and crates/xtask/src/build_wasm.rs:565-597; deferred from quality-gate rollout",
+    "4b97e4047aaf3e23": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/loader/src/loader.rs:1639-1671 and crates/xtask/src/build_wasm.rs:565-597; consolidating would fork it from upstream sync; upstream keeps the loader wasi-sdk/binaryen installers private, so xtask carries its own copy",
     "4c0286b5812fbfab": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/cli/src/version.rs:250-270 and 385-405; consolidating would fork it from upstream sync",
     "4c9cf3b62a056c0f": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/generate/src/node_types.rs:1593-1614 and 1728-1749; consolidating would fork it from upstream sync",
     "4f3d30c1b0b29891": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/generate/src/prepare_grammar.rs:735-748 and 802-815; consolidating would fork it from upstream sync",
@@ -131,13 +131,13 @@
     "c83560b5d0d5a3fb": "Identical to upstream tree-sitter v0.27.2 lib/binding_web/test/query.test.ts (point-range and index-range match cases); kept byte-identical so upstream syncs merge cleanly",
     "d3eeae3515fa209b": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/highlight/src/c_lib.rs:269-283 and 298-313; consolidating would fork it from upstream sync",
     "d58117baad30d536": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) lib/binding_rust/lib.rs:3696-3712 and 3712-3728; consolidating would fork it from upstream sync",
-    "db761ca0bc33b33e": "Pre-existing clone in crates/loader/src/loader.rs:1672-1700 and crates/xtask/src/build_wasm.rs:598-626; deferred from quality-gate rollout",
+    "db761ca0bc33b33e": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/loader/src/loader.rs:1672-1700 and crates/xtask/src/build_wasm.rs:598-626; consolidating would fork it from upstream sync; upstream keeps the loader wasi-sdk/binaryen installers private, so xtask carries its own copy",
     "dd5fcd646b8f4105": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/generate/src/node_types.rs:1468-1482 and 1707-1721; consolidating would fork it from upstream sync",
     "ec8d2ee3411afafb": "Intentional standalone parser template copy of array.h (crates/generate/src/templates/array.h:205-231 and lib/src/array.h:205-231)",
     "efa288c78759e085": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/cli/src/tests/query_test.rs:6527-6540 and 6554-6567; consolidating would fork it from upstream sync",
     "f4296c77496018b1": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/config/src/tree_sitter_config.rs:44-61 and crates/generate/src/generate.rs:126-143; consolidating would fork it from upstream sync; IoError is part of each published crate's public error API and tree-sitter-generate does not depend on tree-sitter-config",
     "f59840d12afcfeeb": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/highlight/src/c_lib.rs:269-283 and 333-348; consolidating would fork it from upstream sync",
     "fa968aaa5384fa25": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) lib/src/wasm_store.c:1710-1720 and 1794-1804; consolidating would fork it from upstream sync",
-    "fe762aa4d0578868": "Pre-existing clone in crates/loader/src/loader.rs:46-79 and crates/xtask/src/build_wasm.rs:55-88; deferred from quality-gate rollout"
+    "fe762aa4d0578868": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/loader/src/loader.rs:46-79 and crates/xtask/src/build_wasm.rs:55-88; consolidating would fork it from upstream sync; upstream keeps the loader wasi-sdk/binaryen installers private, so xtask carries its own copy"
   }
 }
