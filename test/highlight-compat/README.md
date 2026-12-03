@@ -2,14 +2,14 @@
 
 Development harness that compares TextMate scope and style output between reference profiles (`<product|raw|shiki-api|vscode>[:variant]`) and candidates (`native`, `baseline:<name>`). The plan is `docs/plans/textmate-scope-compatibility.md`.
 
-Build this checkout's web binding before running the baseline tests. Rust 1.98.1, Node.js 26.12.1 and npm are required. The harness engines field, lock metadata and CI pin this same Node runtime; CI also pins the tested Rust release. The WASI build downloads its pinned SDK and Binaryen tools when the build cache is empty. Tests and regeneration use only local assets.
+Build this checkout's web binding before running the baseline tests. Rust 1.98.1, Node.js 26.12.1 and Bun are required. The harness engines field and CI pin this same Node runtime; CI also pins the tested Rust release. The WASI build downloads its pinned SDK and Binaryen tools when the build cache is empty. Tests and regeneration use only local assets.
 
 ```sh
 # From the repository root:
 cargo +1.98.1 xtask build-wasm
-(cd lib/binding_web && npm ci && npm run build:ts)
+(cd lib/binding_web && bun install --frozen-lockfile && npm run build:ts)
 cd test/highlight-compat
-npm ci
+bun install --frozen-lockfile
 npm test                                   # read-only: fails on any golden difference
 npm run test:platform                      # opt-in: manifest checks against a live Platform checkout (PLATFORM_ROOT)
 npx tsc --noEmit

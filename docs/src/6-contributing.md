@@ -68,7 +68,8 @@ To make changes to Tree-sitter, you should have:
 1. A C compiler, for compiling the core library and the generated parsers.
 2. A [Rust toolchain][rust], for compiling the Rust bindings, the highlighting library, and the CLI.
 3. Node.js and NPM, for generating parsers from `grammar.js` files.
-4. Nothing else for the Wasm library: `cargo xtask build-wasm` downloads the WASI SDK and binaryen on first use.
+4. Bun, for building and linting the Wasm library's TypeScript (`lib/binding_web`).
+5. Nothing else for the Wasm build itself: `cargo xtask build-wasm` downloads the WASI SDK and binaryen on first use.
 
 ### Building
 
@@ -84,7 +85,7 @@ connection:
 
 ```sh
 cd lib/binding_web
-npm install # or your JS package manager of choice
+bun install --frozen-lockfile
 npm run build
 ```
 

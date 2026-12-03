@@ -56,7 +56,7 @@ See [memory and heap views](docs/runtime-memory.md) for growth, buffer identity,
 
 ```sh
 cd lib/binding_web
-npm install
+bun install --frozen-lockfile
 npm run build   # needs Rust: `cargo xtask build-wasm` downloads the WASI SDK and binaryen
 npm test        # upstream's tests, plus a comparison against the original web-tree-sitter
 ```
