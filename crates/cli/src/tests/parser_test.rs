@@ -9,10 +9,10 @@ use std::{
 };
 
 use tree_sitter::{
-    Decode, IncludedRangesError, InputEdit, LogType, ParseOptions, ParseState, Parser, Point, Range,
+    Decode, IncludedRangesError, InputEdit, LogType, ParseOptions, ParseState, Parser, Point,
+    Range, Tree,
 };
 use tree_sitter_generate::load_grammar_file;
-use tree_sitter_proc_macro::retry;
 
 use super::helpers::{
     allocations,
@@ -1198,91 +1198,106 @@ fn test_parsing_cancelled_by_another_thread() {
 }
 
 // Timeouts
+//
+// A caller implements a timeout by returning `Break` from the progress callback. These tests
+// stop the parse after a fixed number of callback invocations instead of after a wall-clock
+// deadline, so their outcome doesn't depend on how fast the machine runs.
+
+/// Parses `input`, stopping the parse on the `limit`th progress-callback invocation.
+///
+/// Returns the tree (`None` when the parse was stopped), how many times the callback ran, and
+/// the byte offset it last reported.
+fn parse_stopping_after<T: AsRef<[u8]>>(
+    parser: &mut Parser,
+    input: &mut impl FnMut(usize, Point) -> T,
+    limit: usize,
+) -> (Option<Tree>, usize, usize) {
+    let mut calls = 0;
+    let mut offset = 0;
+    let tree = parser.parse_with_options(
+        input,
+        None,
+        Some(ParseOptions::new().progress_callback(&mut |state| {
+            calls += 1;
+            offset = state.current_byte_offset();
+            if calls == limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })),
+    );
+    (tree, calls, offset)
+}
+
+/// The JSON text `[0,0,0,…` starting at `offset`, closed with `]` at the even offset `end`.
+/// The parser may resume reading at any offset, so every offset maps to the right text.
+fn json_zeros_array(offset: usize, end: usize) -> &'static [u8] {
+    match offset {
+        0 => b"[0",
+        _ if offset == end => b"]",
+        _ if offset > end => b"",
+        _ if offset % 2 == 1 => b"0",
+        _ => b",0",
+    }
+}
+
+/// An array long enough that the progress callback always stops the parse first. If the
+/// callback is never consulted, the array closes after 1 MiB instead of hanging the test.
+const ENDLESS: usize = 0x10_0000;
+
+const SHORT_JSON_ARRAY: &str = "[\"ok\", 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]";
+
+fn short_json_array(offset: usize) -> &'static [u8] {
+    SHORT_JSON_ARRAY
+        .as_bytes()
+        .get(offset..)
+        .unwrap_or_default()
+}
 
 #[test]
-#[retry(10)]
 fn test_parsing_with_a_timeout() {
     let mut parser = Parser::new();
     parser.set_language(&get_language("json")).unwrap();
 
-    // Parse an infinitely-long array, but pause after 1ms of processing.
-    let start_time = time::Instant::now();
-    let tree = parser.parse_with_options(
-        &mut |offset, _| {
-            if offset == 0 { b" [" } else { b",0" }
-        },
-        None,
-        Some(ParseOptions::new().progress_callback(&mut |_| {
-            if start_time.elapsed().as_micros() > 1000 {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })),
+    // Parse an endless array, but stop after 10 progress checks.
+    let (tree, calls, first_stop) = parse_stopping_after(
+        &mut parser,
+        &mut |offset, _| json_zeros_array(offset, ENDLESS),
+        10,
     );
     assert!(tree.is_none());
-    assert!(start_time.elapsed().as_micros() < 2000);
+    assert_eq!(calls, 10);
+    assert!(first_stop > 0);
 
-    // Continue parsing, but pause after 1 ms of processing.
-    let start_time = time::Instant::now();
-    let tree = parser.parse_with_options(
-        &mut |offset, _| {
-            if offset == 0 { b" [" } else { b",0" }
-        },
-        None,
-        Some(ParseOptions::new().progress_callback(&mut |_| {
-            if start_time.elapsed().as_micros() > 5000 {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })),
+    // Continue parsing, and stop again. The parser resumes where it left off.
+    let (tree, calls, second_stop) = parse_stopping_after(
+        &mut parser,
+        &mut |offset, _| json_zeros_array(offset, ENDLESS),
+        10,
     );
     assert!(tree.is_none());
-    assert!(start_time.elapsed().as_micros() > 100);
-    assert!(start_time.elapsed().as_micros() < 10000);
+    assert_eq!(calls, 10);
+    assert!(second_stop > first_stop);
 
-    // Finish parsing
+    // Finish parsing by closing the array beyond the point the parser reached.
+    let end = (second_stop + 1000) & !1;
     let tree = parser
-        .parse_with_options(
-            &mut |offset, _| match offset {
-                5001.. => "".as_bytes(),
-                5000 => "]".as_bytes(),
-                _ => ",0".as_bytes(),
-            },
-            None,
-            None,
-        )
+        .parse_with_options(&mut |offset, _| json_zeros_array(offset, end), None, None)
         .unwrap();
+    assert!(!tree.root_node().has_error());
     assert_eq!(tree.root_node().child(0).unwrap().kind(), "array");
 }
 
 #[test]
-#[retry(10)]
 fn test_parsing_with_a_timeout_and_a_reset() {
     let mut parser = Parser::new();
     parser.set_language(&get_language("json")).unwrap();
 
-    let start_time = time::Instant::now();
-    let code = "[\"ok\", 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]";
-    let tree = parser.parse_with_options(
-        &mut |offset, _| {
-            if offset >= code.len() {
-                &[]
-            } else {
-                &code.as_bytes()[offset..]
-            }
-        },
-        None,
-        Some(ParseOptions::new().progress_callback(&mut |_| {
-            if start_time.elapsed().as_micros() > 5 {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })),
-    );
+    let (tree, calls, _) =
+        parse_stopping_after(&mut parser, &mut |offset, _| short_json_array(offset), 1);
     assert!(tree.is_none());
+    assert_eq!(calls, 1);
 
     // Without calling reset, the parser continues from where it left off, so
     // it does not see the changes to the beginning of the source code.
@@ -1300,26 +1315,10 @@ fn test_parsing_with_a_timeout_and_a_reset() {
         "string"
     );
 
-    let start_time = time::Instant::now();
-    let code = "[\"ok\", 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]";
-    let tree = parser.parse_with_options(
-        &mut |offset, _| {
-            if offset >= code.len() {
-                &[]
-            } else {
-                &code.as_bytes()[offset..]
-            }
-        },
-        None,
-        Some(ParseOptions::new().progress_callback(&mut |_| {
-            if start_time.elapsed().as_micros() > 5 {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })),
-    );
+    let (tree, calls, _) =
+        parse_stopping_after(&mut parser, &mut |offset, _| short_json_array(offset), 1);
     assert!(tree.is_none());
+    assert_eq!(calls, 1);
 
     // By calling reset, we force the parser to start over from scratch so
     // that it sees the changes to the beginning of the source code.
@@ -1340,32 +1339,15 @@ fn test_parsing_with_a_timeout_and_a_reset() {
 }
 
 #[test]
-#[retry(10)]
 fn test_parsing_with_a_timeout_and_implicit_reset() {
     allocations::record(|| {
         let mut parser = Parser::new();
         parser.set_language(&get_language("javascript")).unwrap();
 
-        let code = "[\"ok\", 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]";
-        let start_time = time::Instant::now();
-        let tree = parser.parse_with_options(
-            &mut |offset, _| {
-                if offset >= code.len() {
-                    &[]
-                } else {
-                    &code.as_bytes()[offset..]
-                }
-            },
-            None,
-            Some(ParseOptions::new().progress_callback(&mut |_| {
-                if start_time.elapsed().as_micros() > 5 {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })),
-        );
+        let (tree, calls, _) =
+            parse_stopping_after(&mut parser, &mut |offset, _| short_json_array(offset), 1);
         assert!(tree.is_none());
+        assert_eq!(calls, 1);
 
         // Changing the parser's language implicitly resets, discarding
         // the previous partial parse.
@@ -1387,32 +1369,15 @@ fn test_parsing_with_a_timeout_and_implicit_reset() {
 }
 
 #[test]
-#[retry(10)]
 fn test_parsing_with_timeout_and_no_completion() {
     allocations::record(|| {
         let mut parser = Parser::new();
         parser.set_language(&get_language("javascript")).unwrap();
 
-        let code = "[\"ok\", 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]";
-        let start_time = time::Instant::now();
-        let tree = parser.parse_with_options(
-            &mut |offset, _| {
-                if offset >= code.len() {
-                    &[]
-                } else {
-                    &code.as_bytes()[offset..]
-                }
-            },
-            None,
-            Some(ParseOptions::new().progress_callback(&mut |_| {
-                if start_time.elapsed().as_micros() > 5 {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })),
-        );
+        let (tree, calls, _) =
+            parse_stopping_after(&mut parser, &mut |offset, _| short_json_array(offset), 1);
         assert!(tree.is_none());
+        assert_eq!(calls, 1);
 
         // drop the parser when it has an unfinished parse
     });
