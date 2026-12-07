@@ -268,10 +268,15 @@ class NativeCIWorkflowTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 self.assertEqual(result.stdout, b"native=true\n")
 
+
+class StandardsDispatchIntegrationTest(unittest.TestCase):
     def test_workflow_dispatch_initializes_origin_head_before_dupes(self):
         standards_bin = REPO_ROOT / "node_modules" / ".bin" / "standards"
-        workflows = [WORKFLOW, HIGHLIGHT_WORKFLOW]
-        for workflow_path in workflows:
+        self.assertTrue(
+            standards_bin.is_file() and os.access(standards_bin, os.X_OK),
+            f"Expected executable standards CLI at {standards_bin}; run `bun install --frozen-lockfile` first.",
+        )
+        for workflow_path in [WORKFLOW, HIGHLIGHT_WORKFLOW]:
             with self.subTest(workflow=workflow_path.name):
                 script = step_script(
                     workflow_path, "Check unused code and copy-paste duplication"
@@ -291,21 +296,20 @@ class NativeCIWorkflowTest(unittest.TestCase):
             dispatch_env = {
                 key: value
                 for key, value in os.environ.items()
-                if not key.startswith("GITHUB_")
+                if not key.startswith(("GITHUB_", "STANDARDS_"))
             }
             dispatch_env["GITHUB_ACTIONS"] = "true"
             dispatch_env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
 
-            if standards_bin.is_file():
-                uninit = subprocess.run(
-                    [str(standards_bin), "dupes"],
-                    cwd=checkout,
-                    env=dispatch_env,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(uninit.returncode, 2)
-                self.assertIn("origin/main", uninit.stderr)
+            uninit = subprocess.run(
+                [str(standards_bin), "dupes"],
+                cwd=checkout,
+                env=dispatch_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(uninit.returncode, 2)
+            self.assertIn("origin/main", uninit.stderr)
 
             subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", init_snippet],
@@ -317,17 +321,16 @@ class NativeCIWorkflowTest(unittest.TestCase):
             ).stdout.strip()
             self.assertEqual(resolved, "refs/remotes/origin/master")
 
-            if standards_bin.is_file():
-                after = subprocess.run(
-                    [str(standards_bin), "dupes"],
-                    cwd=checkout,
-                    env=dispatch_env,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(
-                    after.returncode, 0, f"{after.stdout}\n{after.stderr}"
-                )
+            after = subprocess.run(
+                [str(standards_bin), "dupes"],
+                cwd=checkout,
+                env=dispatch_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                after.returncode, 0, f"{after.stdout}\n{after.stderr}"
+            )
 
 
 if __name__ == "__main__":

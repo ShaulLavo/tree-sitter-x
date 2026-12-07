@@ -80,7 +80,7 @@ jobs:
           fetch-depth: 0
 
       - name: Test native CI path filter
-        run: python3 .github/scripts/test-native-ci-paths.py
+        run: python3 .github/scripts/test-native-ci-paths.py NativeCIPathsTest NativeCIWorkflowTest
 
       - name: Check native CI inputs
         id: paths
@@ -158,6 +158,9 @@ jobs:
         run: |
           bun install --frozen-lockfile
           echo "STANDARDS_REPORT_DIR=$RUNNER_TEMP/standards-report" >> "$GITHUB_ENV"
+
+      - name: Test Standards dispatch regression
+        run: python3 .github/scripts/test-native-ci-paths.py StandardsDispatchIntegrationTest
 
       - name: Set up stable Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2
