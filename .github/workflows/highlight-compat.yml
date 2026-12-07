@@ -57,8 +57,6 @@ jobs:
 
       - name: Check unused code and copy-paste duplication
         working-directory: .
-        env:
-          JSCPD_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD^1') }}
         run: |
           bun install --frozen-lockfile
           npm run check:unused

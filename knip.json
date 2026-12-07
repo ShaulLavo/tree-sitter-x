@@ -10,7 +10,6 @@
         ".github/scripts/wasm_stdlib.js"
       ],
       "project": [
-        "scripts/**/*.{ts,mts,mjs,js}",
         "docs/src/assets/js/**/*.js",
         "crates/generate/src/**/*.js",
         "lib/binding_rust/**/*.js",
