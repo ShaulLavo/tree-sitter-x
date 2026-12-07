@@ -136,6 +136,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
       pull-requests: write
     steps:
       - name: Checkout repository
@@ -237,6 +238,8 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           GITHUB_TOKEN: ${{ github.token }}
           STANDARDS_REPORT_DIR: ${{ runner.temp }}/standards-report
+          STANDARDS_INGEST_URL: ${{ vars.STANDARDS_INGEST_URL }}
+          STANDARDS_REPORT_SOURCE: workflow-rollup
         run: |
           if [ ! -x node_modules/.bin/standards ]; then
             echo "standards CLI not installed; skipping CI summary report."
