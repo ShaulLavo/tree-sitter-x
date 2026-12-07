@@ -1,19 +1,98 @@
+import json
 import os
 import pathlib
 import re
 import subprocess
+import tempfile
 import textwrap
 import unittest
 
 
 SCRIPT = pathlib.Path(__file__).with_name("native-ci-paths.sh")
-WORKFLOW = SCRIPT.parents[1] / "workflows" / "ci.yml"
+WORKFLOWS_DIR = SCRIPT.parents[1] / "workflows"
+WORKFLOW = WORKFLOWS_DIR / "ci.yml"
+HIGHLIGHT_WORKFLOW = WORKFLOWS_DIR / "highlight-compat.yml"
+REPO_ROOT = SCRIPT.parents[2]
 
 
 def workflow_script(job):
     source = WORKFLOW.read_text().split(f"  {job}:\n", 1)[1]
     source = re.split(r"^  \S+:\n", source, maxsplit=1, flags=re.MULTILINE)[0]
     return textwrap.dedent(source.rsplit("        run: |\n", 1)[1])
+
+
+def step_script(workflow_path, step_name):
+    pattern = rf"^      - name: {re.escape(step_name)}\n(?:        .+\n)*?        run: \|\n((?:          .*\n)+)"
+    match = re.search(pattern, workflow_path.read_text(), flags=re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"Step {step_name!r} not found in {workflow_path.name}")
+    return textwrap.dedent(match.group(1))
+
+
+def origin_head_init_snippet(script):
+    lines = script.splitlines()
+    start = next(
+        (i for i, line in enumerate(lines) if "refs/remotes/origin/HEAD" in line),
+        None,
+    )
+    dupes_idx = next(
+        (i for i, line in enumerate(lines) if "check:duplicates" in line),
+        None,
+    )
+    if start is None or dupes_idx is None or start >= dupes_idx:
+        raise AssertionError(f"Expected origin/HEAD init before check:duplicates in:\n{script}")
+    return "\n".join(lines[start:dupes_idx]) + "\n"
+
+
+def run_git(cwd, *args):
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def create_fresh_master_checkout(tmp_path):
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    checkout = tmp_path / "checkout"
+    run_git(tmp_path, "init", "--bare", "--initial-branch=master", str(origin))
+    run_git(tmp_path, "init", "--initial-branch=master", str(seed))
+    run_git(seed, "config", "user.email", "ci@example.com")
+    run_git(seed, "config", "user.name", "CI")
+    (seed / ".jscpd.json").write_text(
+        json.dumps(
+            {"path": ["."], "format": ["typescript"], "minLines": 5, "minTokens": 10}
+        )
+        + "\n"
+    )
+    baselines = seed / ".baselines"
+    baselines.mkdir()
+    (baselines / "dupes.json").write_text(json.dumps({"entries": []}) + "\n")
+    src = seed / "src"
+    src.mkdir()
+    (src / "sample.ts").write_text(
+        "\n".join(f"export const value{i} = {i};" for i in range(15)) + "\n"
+    )
+    run_git(seed, "add", ".")
+    run_git(seed, "commit", "-m", "initial")
+    run_git(seed, "remote", "add", "origin", str(origin))
+    run_git(seed, "push", "origin", "master")
+
+    checkout.mkdir()
+    run_git(checkout, "init")
+    run_git(checkout, "remote", "add", "origin", str(origin))
+    run_git(
+        checkout,
+        "fetch",
+        "--no-tags",
+        "origin",
+        "+refs/heads/master:refs/remotes/origin/master",
+    )
+    run_git(checkout, "checkout", "--detach", "FETCH_HEAD")
+    return checkout
 
 
 class NativeCIPathsTest(unittest.TestCase):
@@ -188,6 +267,67 @@ class NativeCIWorkflowTest(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 self.assertEqual(result.stdout, b"native=true\n")
+
+    def test_workflow_dispatch_initializes_origin_head_before_dupes(self):
+        standards_bin = REPO_ROOT / "node_modules" / ".bin" / "standards"
+        workflows = [WORKFLOW, HIGHLIGHT_WORKFLOW]
+        for workflow_path in workflows:
+            with self.subTest(workflow=workflow_path.name):
+                script = step_script(
+                    workflow_path, "Check unused code and copy-paste duplication"
+                )
+                init_snippet = origin_head_init_snippet(script)
+                self._verify_origin_head_init(init_snippet, standards_bin)
+
+    def _verify_origin_head_init(self, init_snippet, standards_bin):
+        with tempfile.TemporaryDirectory(prefix="ts-x-dispatch-") as tmp:
+            checkout = create_fresh_master_checkout(pathlib.Path(tmp))
+            before = subprocess.run(
+                ["git", "show-ref", "--verify", "--quiet", "refs/remotes/origin/HEAD"],
+                cwd=checkout,
+            )
+            self.assertNotEqual(before.returncode, 0)
+
+            dispatch_env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("GITHUB_")
+            }
+            dispatch_env["GITHUB_ACTIONS"] = "true"
+            dispatch_env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+
+            if standards_bin.is_file():
+                uninit = subprocess.run(
+                    [str(standards_bin), "dupes"],
+                    cwd=checkout,
+                    env=dispatch_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(uninit.returncode, 2)
+                self.assertIn("origin/main", uninit.stderr)
+
+            subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", init_snippet],
+                cwd=checkout,
+                check=True,
+            )
+            resolved = run_git(
+                checkout, "symbolic-ref", "refs/remotes/origin/HEAD"
+            ).stdout.strip()
+            self.assertEqual(resolved, "refs/remotes/origin/master")
+
+            if standards_bin.is_file():
+                after = subprocess.run(
+                    [str(standards_bin), "dupes"],
+                    cwd=checkout,
+                    env=dispatch_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    after.returncode, 0, f"{after.stdout}\n{after.stderr}"
+                )
 
 
 if __name__ == "__main__":

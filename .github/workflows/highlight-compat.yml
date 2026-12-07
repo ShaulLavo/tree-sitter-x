@@ -60,6 +60,9 @@ jobs:
         run: |
           bun install --frozen-lockfile
           npm run check:unused
+          if ! git show-ref --verify --quiet refs/remotes/origin/HEAD && git show-ref --verify --quiet refs/remotes/origin/master; then
+            git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+          fi
           npm run check:duplicates
 
       - name: Build scope-compat TypeScript output

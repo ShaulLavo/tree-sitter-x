@@ -31,7 +31,7 @@ if [ "$status" -eq 0 ]; then
     --status pass \
     --summary "$pass_summary" \
     --duration-ms "$duration_ms" \
-    --exit-code 0
+    --exit-code 0 || echo "::warning::standards report record failed for $gate"
   exit 0
 fi
 
@@ -42,5 +42,5 @@ node_modules/.bin/standards report record \
   --summary "exited with status $status" \
   --duration-ms "$duration_ms" \
   --exit-code "$status" \
-  --excerpt-file "$excerpt" || true
+  --excerpt-file "$excerpt" || echo "::warning::standards report record failed for $gate"
 exit "$status"

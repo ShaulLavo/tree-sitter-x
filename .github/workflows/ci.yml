@@ -194,10 +194,15 @@ jobs:
         run: |
           bun install --cwd test/highlight-compat --frozen-lockfile
           bun run check:unused
+          if ! git show-ref --verify --quiet refs/remotes/origin/HEAD && git show-ref --verify --quiet refs/remotes/origin/master; then
+            git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+          fi
           bun run check:duplicates
 
       - name: Code quality report
         id: codequality
+        continue-on-error: true
+        timeout-minutes: 5
         env:
           PR_BASE_REF: ${{ github.base_ref }}
           PUSH_BASE_SHA: ${{ github.event.before }}
@@ -212,6 +217,8 @@ jobs:
 
       - name: Upload code quality report
         if: always() && steps.codequality.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: codequality-report
@@ -221,6 +228,7 @@ jobs:
 
       - name: Report CI summary
         if: always()
+        continue-on-error: true
         timeout-minutes: 5
         env:
           JOB_STATUS: ${{ job.status }}
@@ -235,7 +243,7 @@ jobs:
           if [ "$JOB_STATUS" != "cancelled" ]; then
             args+=(--comment)
           fi
-          if ! node_modules/.bin/standards "${args[@]}"; then
+          if ! timeout 240 node_modules/.bin/standards "${args[@]}"; then
             echo "::warning::standards report exited non-zero; skipping CI summary report."
           fi
 
