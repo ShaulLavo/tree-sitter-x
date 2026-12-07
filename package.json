@@ -6,6 +6,6 @@
     "check:duplicates": "standards dupes"
   },
   "devDependencies": {
-    "@shaulavo/standards": "0.2.4"
+    "@shaulavo/standards": "0.2.5"
   }
 }
