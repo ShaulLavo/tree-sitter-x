@@ -14,10 +14,17 @@ exclude = [
   "**/vendor/**",
   "**/third-party/**",
   "**/generated/**",
+  "**/*.min.js",
+  "**/*.min.mjs",
+  "**/*.min.cjs",
+  "crates/cli/benches/**",
   "crates/cli/src/templates/**",
+  "docs/**",
   "lib/binding_rust/bindings.rs",
   "lib/binding_web/debug/**",
+  "lib/binding_web/script/bench.mjs",
   "lib/binding_web/script/import-meta-url.cjs",
+  "lib/binding_web/test/fixtures/**",
   "lib/binding_web/web-tree-sitter.*",
   "test/fixtures/**",
   "test/highlight-compat/artifacts/**",
@@ -25,5 +32,6 @@ exclude = [
   "test/highlight-compat/fixtures/**",
   "test/highlight-compat/golden/**",
   "test/highlight-compat/references/**",
+  "test/highlight-compat/tests/fixtures/**",
 ]
-languages = [ "es", "rust", "go" ]
+languages = [ "es", "rust" ]
