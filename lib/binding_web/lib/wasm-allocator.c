@@ -16,7 +16,7 @@ typedef struct {
   Header *next;
 } Links;
 
-enum { ALIGN = 16, USED = 1, PAGE = 65536, SMALL_LIMIT = 512 };
+enum { ALIGN = 16, USED = 1, PAGE = 65536, SMALL_LIMIT = 512, BIN_PROBES = 8 };
 _Static_assert(sizeof(Header) + sizeof(Links) <= ALIGN, "block must fit the free-list links");
 _Static_assert(ALIGN >= _Alignof(max_align_t), "allocator alignment");
 
@@ -69,10 +69,18 @@ static void link_free(Header *block, uint32_t size) {
 static Header *find_free(uint32_t size) {
   unsigned bin = bin_for(size);
   Header *block = bins[bin];
-  while (block && block->size < size) block = links(block)->next;
-  if (block) return block;
+  for (unsigned i = 0; block && i < BIN_PROBES; i++) {
+    if (block->size >= size) return block;
+    block = links(block)->next;
+  }
+  // Every block in a larger bin fits. Prefer one of those or the unused
+  // tail over searching a fragmented size class.
   uint64_t larger = nonempty & (UINT64_MAX << (bin + 1));
-  return larger ? bins[__builtin_ctzll(larger)] : NULL;
+  if (larger) return bins[__builtin_ctzll(larger)];
+  if (top && limit - (uintptr_t)top >= size) return NULL;
+  // Before growing linear memory, check for a fit beyond the probe limit.
+  while (block && block->size < size) block = links(block)->next;
+  return block;
 }
 
 static void start_region(uintptr_t start, uintptr_t end) {

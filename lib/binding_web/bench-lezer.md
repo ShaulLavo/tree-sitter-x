@@ -8,7 +8,7 @@ dependencies and stay out of the published package.
 
 ## Measured results on December 26, 2026
 
-On an Apple M1 with Chromium 159.0.8154.6, this build reached the last
+On an Apple M1 with Chromium 159.0.8154.6, build `407aef37` reached the last
 highlight sooner than Lezer on all seven warm inputs and five of seven cold
 inputs. Lezer was faster at highlighting a tree that was already parsed on
 all seven inputs. It also won six of seven viewport comparisons.
@@ -100,8 +100,9 @@ the actual bridge sources. Input hashes and individual samples are in the JSON.
   incremental parsing, checking the new length and releasing temporary trees.
   Text and edit coordinates are prepared beforehand. `--chunked` uses 4,096-unit
   reads for both engines. The default supplies strings.
-- Each pair reverses engine order. With three builds, use rounds divisible by
-  six to balance positions. The report gives median elapsed time and, when
+- Each pair reverses engine order. The script requires an even number of rounds
+  with two builds and a multiple of six with three to balance positions.
+  The report gives median elapsed time and, when
   available, mean calling-thread CPU time. Use the measured open samples
   directly. Adding separately calculated medians can give a different result.
 

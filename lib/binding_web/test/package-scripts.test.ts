@@ -24,6 +24,14 @@ function run(script: string, cwd: string) {
   return spawnSync(process.execPath, [script], { cwd, encoding: 'utf8', timeout: 20_000 });
 }
 
+it('rejects incomplete three-engine benchmark cycles before building the grammar', () => {
+  const result = spawnSync(process.execPath, [
+    join(web, 'script/bench-lezer.mjs'), '--baseline', '.', '--rounds', '4',
+  ], { cwd: scratch, encoding: 'utf8', timeout: 20_000 });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('positive multiple of 6 rounds');
+});
+
 describe('web bundle subprocess', () => {
   it('fails when the real bundler cannot resolve its entry point', () => {
     const result = run(join(web, 'script/build.ts'), scratch);

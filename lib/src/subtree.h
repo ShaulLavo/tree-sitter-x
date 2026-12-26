@@ -299,7 +299,8 @@ static inline uint32_t ts_subtree_child_count(Subtree self) {
 }
 
 static inline uint32_t ts_subtree_repeat_depth(Subtree self) {
-  return self.data.is_inline ? 0 : self.ptr->repeat_depth;
+  // On external leaves the same storage holds the scanner state.
+  return ts_subtree_child_count(self) ? self.ptr->repeat_depth : 0;
 }
 
 static inline uint32_t ts_subtree_is_repetition(Subtree self) {
