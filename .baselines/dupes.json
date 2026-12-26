@@ -46,11 +46,6 @@
       "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/cli/src/tests/query_test.rs:2948-2961 and 2964-2979; consolidating would fork it from upstream sync"
     },
     {
-      "key": "20ba7f4fda5048bb",
-      "allowance": 1,
-      "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/generate/src/prepare_grammar.rs:887-921 and 952-986; consolidating would fork it from upstream sync"
-    },
-    {
       "key": "2a88c5623354d07d",
       "allowance": 1,
       "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/config/src/tree_sitter_config.rs:25-42 and crates/generate/src/generate.rs:106-123; consolidating would fork it from upstream sync; IoError is part of each published crate's public error API and tree-sitter-generate does not depend on tree-sitter-config"
@@ -119,11 +114,6 @@
       "key": "4f3d30c1b0b29891",
       "allowance": 1,
       "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/generate/src/prepare_grammar.rs:735-748 and 802-815; consolidating would fork it from upstream sync"
-    },
-    {
-      "key": "5072688f0ecc440a",
-      "allowance": 1,
-      "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/highlight/src/c_lib.rs:301-314 and 336-349; consolidating would fork it from upstream sync"
     },
     {
       "key": "515323bd3a86fff4",
@@ -251,11 +241,6 @@
       "reason": "Identical to upstream tree-sitter v0.27.2 lib/binding_web/test/query.test.ts (point-range and index-range match cases); kept byte-identical so upstream syncs merge cleanly"
     },
     {
-      "key": "d3eeae3515fa209b",
-      "allowance": 1,
-      "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/highlight/src/c_lib.rs:269-283 and 298-313; consolidating would fork it from upstream sync"
-    },
-    {
       "key": "d58117baad30d536",
       "allowance": 1,
       "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) lib/binding_rust/lib.rs:3696-3712 and 3712-3728; consolidating would fork it from upstream sync"
@@ -286,19 +271,9 @@
       "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/config/src/tree_sitter_config.rs:44-61 and crates/generate/src/generate.rs:126-143; consolidating would fork it from upstream sync; IoError is part of each published crate's public error API and tree-sitter-generate does not depend on tree-sitter-config"
     },
     {
-      "key": "f59840d12afcfeeb",
-      "allowance": 1,
-      "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/highlight/src/c_lib.rs:269-283 and 333-348; consolidating would fork it from upstream sync"
-    },
-    {
       "key": "fa968aaa5384fa25",
       "allowance": 1,
       "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) lib/src/wasm_store.c:1710-1720 and 1794-1804; consolidating would fork it from upstream sync"
-    },
-    {
-      "key": "fe762aa4d0578868",
-      "allowance": 1,
-      "reason": "Identical to upstream tree-sitter v0.27.0-223-gf887ad17 (last synced in #83) crates/loader/src/loader.rs:46-79 and crates/xtask/src/build_wasm.rs:55-88; consolidating would fork it from upstream sync; upstream keeps the loader wasi-sdk/binaryen installers private, so xtask carries its own copy"
     }
   ]
 }

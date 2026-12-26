@@ -1,14 +1,10 @@
 #![cfg_attr(not(any(test, doctest)), doc = include_str!("../README.md"))]
 
 pub mod c_lib;
-use core::slice;
 use std::{
     borrow::Cow,
-    char::{DecodeUtf16, REPLACEMENT_CHARACTER},
     collections::HashSet,
-    io, iter,
-    marker::PhantomData,
-    mem::{self, MaybeUninit},
+    io, iter, mem,
     ops::{self, ControlFlow},
     sync::{
         LazyLock,
@@ -21,218 +17,8 @@ use streaming_iterator::StreamingIterator;
 use thiserror::Error;
 use tree_sitter::{
     Decode, Language, LossyUtf8, Node, ParseOptions, ParseState, Parser, Point, Query,
-    QueryCapture, QueryCaptures, QueryCursor, QueryError, QueryMatch, Range, TextProvider, Tree,
-    ffi,
+    QueryCaptures, QueryCursor, QueryError, QueryMatch, Range, TextProvider, Tree, ffi,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SourceEncoding {
-    Utf8,
-    Utf16Le,
-    Utf16Be,
-}
-
-impl SourceEncoding {
-    const fn from_input(encoding: Option<u32>) -> Self {
-        match encoding {
-            Some(ffi::TSInputEncodingUTF16LE) => Self::Utf16Le,
-            Some(ffi::TSInputEncodingUTF16BE) => Self::Utf16Be,
-            _ => Self::Utf8,
-        }
-    }
-    const fn unit(self, pair: [u8; 2]) -> u16 {
-        match self {
-            Self::Utf16Le => u16::from_le_bytes(pair),
-            Self::Utf16Be => u16::from_be_bytes(pair),
-            Self::Utf8 => unreachable!(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SourceText<'a> {
-    bytes: &'a [u8],
-    encoding: SourceEncoding,
-}
-impl<'a> SourceText<'a> {
-    const fn new(bytes: &'a [u8], encoding: Option<u32>) -> Self {
-        Self {
-            bytes,
-            encoding: SourceEncoding::from_input(encoding),
-        }
-    }
-    const fn len(self) -> usize {
-        self.bytes.len()
-    }
-    fn parse(self, parser: &mut Parser, options: ParseOptions) -> Option<Tree> {
-        let read = &mut |offset: usize, _: Point| self.bytes.get(offset..).unwrap_or_default();
-        match self.encoding {
-            SourceEncoding::Utf8 => parser.parse_with_options(read, None, Some(options)),
-            SourceEncoding::Utf16Le => {
-                parser.parse_custom_encoding::<Utf16LeDecode, _, _>(read, None, Some(options))
-            }
-            SourceEncoding::Utf16Be => {
-                parser.parse_custom_encoding::<Utf16BeDecode, _, _>(read, None, Some(options))
-            }
-        }
-    }
-    fn units(self, range: ops::Range<usize>) -> Utf16Units<'a> {
-        Utf16Units {
-            pairs: self.bytes[range].as_chunks::<2>().0.iter(),
-            encoding: self.encoding,
-        }
-    }
-    fn chunks(self, range: ops::Range<usize>) -> SourceChunks<'a> {
-        if self.encoding == SourceEncoding::Utf8 {
-            return SourceChunks::Utf8(Some(&self.bytes[range]));
-        }
-        let odd_tail = !range.len().is_multiple_of(2);
-        SourceChunks::Utf16(LossyUtf16Chars {
-            chars: char::decode_utf16(self.units(range)),
-            odd_tail,
-        })
-    }
-    fn name_bytes(self, range: ops::Range<usize>) -> Option<&'a [u8]> {
-        if self.encoding == SourceEncoding::Utf8 {
-            return str::from_utf8(&self.bytes[range.clone()])
-                .ok()
-                .map(|_| &self.bytes[range]);
-        }
-        if !range.len().is_multiple_of(2)
-            || char::decode_utf16(self.units(range.clone())).any(|c| c.is_err())
-        {
-            return None;
-        }
-        Some(&self.bytes[range])
-    }
-    fn name_str(self, range: ops::Range<usize>) -> Option<Cow<'a, str>> {
-        if self.encoding == SourceEncoding::Utf8 {
-            return str::from_utf8(&self.bytes[range]).ok().map(Cow::Borrowed);
-        }
-        if !range.len().is_multiple_of(2) {
-            return None;
-        }
-        char::decode_utf16(self.units(range))
-            .collect::<Result<String, _>>()
-            .ok()
-            .map(Cow::Owned)
-    }
-}
-
-const DECODED_CHUNK_CAPACITY: usize = 64;
-struct DecodedChunk {
-    bytes: [u8; DECODED_CHUNK_CAPACITY],
-    len: usize,
-}
-enum SourceChunk<'a> {
-    Borrowed(&'a [u8]),
-    Decoded(DecodedChunk),
-}
-impl AsRef<[u8]> for SourceChunk<'_> {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(bytes) => bytes,
-            Self::Decoded(chunk) => &chunk.bytes[..chunk.len],
-        }
-    }
-}
-enum SourceChunks<'a> {
-    Utf8(Option<&'a [u8]>),
-    Utf16(LossyUtf16Chars<'a>),
-}
-impl<'a> Iterator for SourceChunks<'a> {
-    type Item = SourceChunk<'a>;
-    fn next(&mut self) -> Option<Self::Item> {
-        let Self::Utf16(chars) = self else {
-            let Self::Utf8(bytes) = self else {
-                unreachable!()
-            };
-            return bytes.take().map(SourceChunk::Borrowed);
-        };
-        let mut chunk = DecodedChunk {
-            bytes: [0; DECODED_CHUNK_CAPACITY],
-            len: 0,
-        };
-        while chunk.len + 4 <= DECODED_CHUNK_CAPACITY {
-            let Some(c) = chars.next() else { break };
-            chunk.len += c.encode_utf8(&mut chunk.bytes[chunk.len..]).len();
-        }
-        (chunk.len != 0).then_some(SourceChunk::Decoded(chunk))
-    }
-}
-struct Utf16Units<'a> {
-    pairs: slice::Iter<'a, [u8; 2]>,
-    encoding: SourceEncoding,
-}
-impl Iterator for Utf16Units<'_> {
-    type Item = u16;
-    fn next(&mut self) -> Option<u16> {
-        self.pairs.next().map(|p| self.encoding.unit([p[0], p[1]]))
-    }
-}
-struct LossyUtf16Chars<'a> {
-    chars: DecodeUtf16<Utf16Units<'a>>,
-    odd_tail: bool,
-}
-impl Iterator for LossyUtf16Chars<'_> {
-    type Item = char;
-    fn next(&mut self) -> Option<char> {
-        if let Some(c) = self.chars.next() {
-            return Some(c.unwrap_or(REPLACEMENT_CHARACTER));
-        }
-        mem::take(&mut self.odd_tail).then_some(REPLACEMENT_CHARACTER)
-    }
-}
-impl<'a> TextProvider<SourceChunk<'a>> for SourceText<'a> {
-    type I = SourceChunks<'a>;
-    fn text(&mut self, node: Node) -> Self::I {
-        self.chunks(node.byte_range())
-    }
-}
-struct Utf16LeDecode;
-struct Utf16BeDecode;
-impl Decode for Utf16LeDecode {
-    fn decode(bytes: &[u8]) -> (i32, u32) {
-        decode_utf16_code_point(bytes, SourceEncoding::Utf16Le)
-    }
-}
-impl Decode for Utf16BeDecode {
-    fn decode(bytes: &[u8]) -> (i32, u32) {
-        decode_utf16_code_point(bytes, SourceEncoding::Utf16Be)
-    }
-}
-// Match the native UTF-16 decoder's consumed bytes and lone-surrogate code points.
-fn decode_utf16_code_point(bytes: &[u8], encoding: SourceEncoding) -> (i32, u32) {
-    if bytes.len() < 2 {
-        return (-1, bytes.len() as u32);
-    }
-    let lead = encoding.unit([bytes[0], bytes[1]]);
-    if !(0xd800..=0xdbff).contains(&lead) || bytes.len() < 4 {
-        return (i32::from(lead), 2);
-    }
-    let trail = encoding.unit([bytes[2], bytes[3]]);
-    if !(0xdc00..=0xdfff).contains(&trail) {
-        return (i32::from(lead), 2);
-    }
-    (
-        0x10000 + ((i32::from(lead) - 0xd800) << 10 | (i32::from(trail) - 0xdc00)),
-        4,
-    )
-}
-
-/// Write a source byte range as UTF-8. UTF-16 is decoded lossily, including an odd
-/// trailing byte; UTF-8 bytes pass through unchanged. Ranges index submitted bytes.
-pub fn write_source_utf8(
-    source: &[u8],
-    encoding: Option<u32>,
-    range: ops::Range<usize>,
-    output: &mut impl io::Write,
-) -> io::Result<()> {
-    for chunk in SourceText::new(source, encoding).chunks(range) {
-        output.write_all(chunk.as_ref())?;
-    }
-    Ok(())
-}
 
 const CANCELLATION_CHECK_INTERVAL: usize = 100;
 const BUFFER_HTML_RESERVE_CAPACITY: usize = 10 * 1024;
@@ -308,12 +94,14 @@ pub enum Error {
     Cancelled,
     #[error("Invalid language: {0}")]
     InvalidLanguage(#[from] tree_sitter::LanguageError),
+    #[error("Tree language doesn't match the highlight configuration")]
+    LanguageMismatch,
     #[error("Unknown error")]
     Unknown,
 }
 
 /// Represents a single step in rendering a syntax-highlighted document.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HighlightEvent {
     Source { start: usize, end: usize },
     HighlightStart(Highlight),
@@ -359,126 +147,320 @@ pub struct HtmlRenderer {
     last_carriage_return: Option<usize>,
 }
 
+/// How a [`HighlightSource`]'s bytes encode its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// The text of a document to highlight.
+///
+/// This is implemented for references to UTF-8 text, such as `&[u8]`, `&str` and `&Vec<u8>`.
+/// Wrap a source in [`Encoded`] if its text is UTF-16. Implement it for a rope or another chunked
+/// buffer to highlight its text without first copying it into one slice. Chunks must not split a
+/// character.
+pub trait HighlightSource: Copy {
+    /// A chunk of the text's bytes.
+    type Chunk: AsRef<[u8]>;
+
+    /// An iterator over the consecutive chunks of a byte range.
+    type Chunks: Iterator<Item = Self::Chunk>;
+
+    /// The length of the text, in bytes.
+    fn len(&self) -> usize;
+
+    /// Whether the text is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The bytes from `byte_offset` to the end of the chunk that contains it, or an empty chunk if
+    /// `byte_offset` is at or past the end of the text.
+    fn chunk_at(&self, byte_offset: usize) -> Self::Chunk;
+
+    /// The bytes in `range`, as consecutive chunks.
+    fn chunks(&self, range: ops::Range<usize>) -> Self::Chunks;
+
+    /// How the bytes encode the text.
+    fn encoding(&self) -> Encoding {
+        Encoding::Utf8
+    }
+}
+
+impl<'a, T: AsRef<[u8]> + ?Sized> HighlightSource for &'a T {
+    type Chunk = &'a [u8];
+    type Chunks = iter::Once<&'a [u8]>;
+
+    fn len(&self) -> usize {
+        (*self).as_ref().len()
+    }
+
+    fn chunk_at(&self, byte_offset: usize) -> &'a [u8] {
+        (*self).as_ref().get(byte_offset..).unwrap_or_default()
+    }
+
+    fn chunks(&self, range: ops::Range<usize>) -> Self::Chunks {
+        iter::once(&(*self).as_ref()[range])
+    }
+}
+
+/// A source whose bytes are in the given encoding.
+#[derive(Clone, Copy)]
+pub struct Encoded<S>(pub S, pub Encoding);
+
+impl<S: HighlightSource> HighlightSource for Encoded<S> {
+    type Chunk = S::Chunk;
+    type Chunks = S::Chunks;
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn chunk_at(&self, byte_offset: usize) -> S::Chunk {
+        self.0.chunk_at(byte_offset)
+    }
+
+    fn chunks(&self, range: ops::Range<usize>) -> S::Chunks {
+        self.0.chunks(range)
+    }
+
+    fn encoding(&self) -> Encoding {
+        self.1
+    }
+}
+
+/// The bytes of a range of the source: the chunk itself when the range lies within one chunk.
 #[derive(Debug)]
-struct LocalDef<'a> {
-    name: &'a [u8],
+enum SourceBytes<C> {
+    Chunk(C),
+    Owned(Vec<u8>),
+}
+
+impl<C: AsRef<[u8]>> AsRef<[u8]> for SourceBytes<C> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Chunk(chunk) => chunk.as_ref(),
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+/// The bytes in `range`.
+fn source_bytes<S: HighlightSource>(source: S, range: ops::Range<usize>) -> SourceBytes<S::Chunk> {
+    let mut chunks = source.chunks(range);
+    let Some(first) = chunks.next() else {
+        return SourceBytes::Owned(Vec::new());
+    };
+    match chunks.next() {
+        None => SourceBytes::Chunk(first),
+        Some(second) => {
+            let mut bytes = first.as_ref().to_vec();
+            bytes.extend_from_slice(second.as_ref());
+            chunks.for_each(|chunk| bytes.extend_from_slice(chunk.as_ref()));
+            SourceBytes::Owned(bytes)
+        }
+    }
+}
+
+impl Encoding {
+    const fn from_input(encoding: Option<u32>) -> Self {
+        match encoding {
+            Some(ffi::TSInputEncodingUTF16LE) => Self::Utf16Le,
+            Some(ffi::TSInputEncodingUTF16BE) => Self::Utf16Be,
+            _ => Self::Utf8,
+        }
+    }
+
+    const fn unit_decoder(self) -> fn([u8; 2]) -> u16 {
+        match self {
+            Self::Utf16Le => u16::from_le_bytes,
+            Self::Utf16Be => u16::from_be_bytes,
+            Self::Utf8 => unreachable!(),
+        }
+    }
+}
+
+fn utf16_units(bytes: &[u8], encoding: Encoding) -> impl Iterator<Item = u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(encoding.unit_decoder())
+}
+
+// Identifiers must be well-formed even when the displayed text is decoded lossily.
+fn name_bytes<S: HighlightSource>(
+    source: S,
+    range: ops::Range<usize>,
+) -> Option<SourceBytes<S::Chunk>> {
+    let name = source_bytes(source, range);
+    let bytes = name.as_ref();
+    if source.encoding() == Encoding::Utf8 {
+        str::from_utf8(bytes).ok()?;
+        return Some(name);
+    }
+    if !bytes.len().is_multiple_of(2)
+        || char::decode_utf16(utf16_units(bytes, source.encoding())).any(|c| c.is_err())
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn name_str<S: HighlightSource>(source: S, range: ops::Range<usize>) -> Option<String> {
+    let name = source_bytes(source, range);
+    let bytes = name.as_ref();
+    if source.encoding() == Encoding::Utf8 {
+        return str::from_utf8(bytes).ok().map(str::to_owned);
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    char::decode_utf16(utf16_units(bytes, source.encoding()))
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
+fn decoded_chars(bytes: &[u8], encoding: Encoding) -> impl Iterator<Item = char> {
+    let tail = (!bytes.len().is_multiple_of(2)).then_some(char::REPLACEMENT_CHARACTER);
+    char::decode_utf16(utf16_units(bytes, encoding))
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .chain(tail)
+}
+
+/// Write a source byte range as UTF-8. UTF-16 is decoded lossily, including an odd
+/// trailing byte. UTF-8 bytes pass through unchanged. Ranges index submitted bytes.
+pub fn write_source_utf8(
+    source: &[u8],
+    encoding: Option<u32>,
+    range: ops::Range<usize>,
+    output: &mut impl io::Write,
+) -> io::Result<()> {
+    write_utf8(output, &source[range], Encoding::from_input(encoding))
+}
+
+/// Writes the supplied bytes as UTF-8, replacing malformed UTF-16 with U+FFFD.
+pub fn write_utf8(output: &mut impl io::Write, bytes: &[u8], encoding: Encoding) -> io::Result<()> {
+    if encoding == Encoding::Utf8 {
+        return output.write_all(bytes);
+    }
+    let mut buffer = [0; 64];
+    let mut len = 0;
+    for c in decoded_chars(bytes, encoding) {
+        if len + 4 > buffer.len() {
+            output.write_all(&buffer[..len])?;
+            len = 0;
+        }
+        len += c.encode_utf8(&mut buffer[len..]).len();
+    }
+    output.write_all(&buffer[..len])
+}
+
+fn source_utf8<S: HighlightSource>(source: S, range: ops::Range<usize>) -> SourceBytes<S::Chunk> {
+    if source.encoding() == Encoding::Utf8 {
+        return source_bytes(source, range);
+    }
+    let mut text = String::new();
+    for chunk in source.chunks(range) {
+        text.extend(decoded_chars(chunk.as_ref(), source.encoding()));
+    }
+    SourceBytes::Owned(text.into_bytes())
+}
+
+/// Gives query predicates the source's text as UTF-8.
+#[derive(Clone, Copy)]
+struct SourceText<S>(S);
+
+impl<S: HighlightSource> TextProvider<SourceBytes<S::Chunk>> for SourceText<S> {
+    type I = iter::Once<SourceBytes<S::Chunk>>;
+
+    fn text(&mut self, node: Node) -> Self::I {
+        iter::once(source_utf8(self.0, node.byte_range()))
+    }
+}
+
+struct Utf16Le;
+struct Utf16Be;
+
+impl Decode for Utf16Le {
+    fn decode(bytes: &[u8]) -> (i32, u32) {
+        decode_utf16(bytes, u16::from_le_bytes)
+    }
+}
+
+impl Decode for Utf16Be {
+    fn decode(bytes: &[u8]) -> (i32, u32) {
+        decode_utf16(bytes, u16::from_be_bytes)
+    }
+}
+
+/// Decodes the first code point in UTF-16 `bytes`, returning it and its length in bytes. An
+/// unpaired surrogate is returned as is.
+fn decode_utf16(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> (i32, u32) {
+    let code_units = bytes.as_chunks::<2>().0.iter().copied().map(from_bytes);
+    match char::decode_utf16(code_units).next() {
+        Some(Ok(c)) => (c as i32, 2 * c.len_utf16() as u32),
+        Some(Err(error)) => (i32::from(error.unpaired_surrogate()), 2),
+        None => (-1, bytes.len() as u32),
+    }
+}
+
+#[derive(Debug)]
+struct LocalDef<C> {
+    name: SourceBytes<C>,
     value_range: ops::Range<usize>,
     highlight: Option<Highlight>,
 }
 
 #[derive(Debug)]
-struct LocalScope<'a> {
+struct LocalScope<C> {
     inherits: bool,
     range: ops::Range<usize>,
-    local_defs: Vec<LocalDef<'a>>,
+    local_defs: Vec<LocalDef<C>>,
 }
 
-struct HighlightIter<'a, F>
+struct HighlightIter<'a, F, S>
 where
     F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
+    S: HighlightSource,
 {
-    source: SourceText<'a>,
+    source: S,
     language_name: &'a str,
     byte_offset: usize,
     highlighter: &'a mut Highlighter,
     injection_callback: F,
     cancellation_flag: Option<&'a AtomicUsize>,
-    layers: Vec<HighlightIterLayer<'a>>,
+    layers: Vec<HighlightIterLayer<'a, S>>,
     iter_count: usize,
     next_event: Option<HighlightEvent>,
     last_highlight_range: Option<(usize, usize, usize)>,
 }
 
-struct HighlightIterLayer<'a> {
+struct HighlightIterLayer<'a, S: HighlightSource> {
     _tree: Tree,
     cursor: QueryCursor,
-    captures: iter::Peekable<_QueryCaptures<'a, 'a, SourceText<'a>, SourceChunk<'a>>>,
+    captures: iter::Peekable<Captures<'a, SourceText<S>, SourceBytes<S::Chunk>>>,
     config: &'a HighlightConfiguration,
     highlight_end_stack: Vec<usize>,
-    scope_stack: Vec<LocalScope<'a>>,
+    scope_stack: Vec<LocalScope<S::Chunk>>,
     ranges: Vec<Range>,
     depth: usize,
 }
 
-pub struct _QueryCaptures<'query, 'tree, T: TextProvider<I>, I: AsRef<[u8]>> {
-    ptr: *mut ffi::TSQueryCursor,
-    query: &'query Query,
-    text_provider: T,
-    buffer1: Vec<u8>,
-    buffer2: Vec<u8>,
-    _current_match: Option<(QueryMatch<'query, 'tree>, usize)>,
-    _options: Option<*mut ffi::TSQueryCursorOptions>,
-    _phantom: PhantomData<(&'tree (), I)>,
-}
+/// A query's captures as an iterator of owned matches, so that the highlighter can peek ahead.
+struct Captures<'a, T: TextProvider<I>, I: AsRef<[u8]>>(QueryCaptures<'a, 'a, 'static, T, I>);
 
-struct _QueryMatch<'cursor, 'tree> {
-    pub _pattern_index: usize,
-    pub _captures: &'cursor [QueryCapture<'tree>],
-    _id: u32,
-    _cursor: *mut ffi::TSQueryCursor,
-}
-
-impl<'tree> _QueryMatch<'_, 'tree> {
-    #[expect(
-        clippy::used_underscore_items,
-        reason = "mirrors internal QueryMatch layout for transmute"
-    )]
-    fn new(m: &ffi::TSQueryMatch, cursor: *mut ffi::TSQueryCursor) -> Self {
-        _QueryMatch {
-            _cursor: cursor,
-            _id: m.id,
-            _pattern_index: m.pattern_index as usize,
-            _captures: if m.capture_count > 0 {
-                unsafe {
-                    slice::from_raw_parts(
-                        m.captures.cast::<QueryCapture<'tree>>(),
-                        m.capture_count as usize,
-                    )
-                }
-            } else {
-                Default::default()
-            },
-        }
-    }
-}
-
-impl<'query, 'tree, T: TextProvider<I>, I: AsRef<[u8]>> Iterator
-    for _QueryCaptures<'query, 'tree, T, I>
-{
-    type Item = (QueryMatch<'query, 'tree>, usize);
+impl<'a, T: TextProvider<I>, I: AsRef<[u8]>> Iterator for Captures<'a, T, I> {
+    type Item = (QueryMatch<'a, 'a>, usize);
 
     fn next(&mut self) -> Option<Self::Item> {
-        unsafe {
-            loop {
-                let mut capture_index = 0u32;
-                let mut m = MaybeUninit::<ffi::TSQueryMatch>::uninit();
-                if ffi::ts_query_cursor_next_capture(
-                    self.ptr,
-                    m.as_mut_ptr(),
-                    core::ptr::addr_of_mut!(capture_index),
-                ) {
-                    #[expect(
-                        clippy::transmute_undefined_repr,
-                        reason = "intentional transmute between mirror types"
-                    )]
-                    let result = std::mem::transmute::<_QueryMatch, QueryMatch>(_QueryMatch::new(
-                        &m.assume_init(),
-                        self.ptr,
-                    ));
-                    if result.satisfies_text_predicates(
-                        self.query,
-                        &mut self.buffer1,
-                        &mut self.buffer2,
-                        &mut self.text_provider,
-                    ) {
-                        return Some((result, capture_index as usize));
-                    }
-                    result.remove();
-                } else {
-                    return None;
-                }
-            }
-        }
+        // SAFETY: `QueryMatch` has no destructor, so this copies a handle to the cursor's current
+        // match. Its captures are only read before the cursor advances again.
+        self.0.next().map(|item| unsafe { core::ptr::read(item) })
     }
 }
 
@@ -501,19 +483,30 @@ impl Highlighter {
         &mut self.parser
     }
 
-    /// Iterate over highlighted regions. Source ranges index the submitted bytes,
-    /// including BOM bytes. UTF-16LE/BE use the selected byte order; other encoding
-    /// values mean UTF-8. Malformed UTF-16 is lossy for predicates and display,
-    /// and is excluded from local and injection names.
-    pub fn highlight<'a>(
+    /// Iterate over the highlighted regions of `source`.
+    ///
+    /// `tree` is a syntax tree already parsed from `source` with `config`'s language, which is
+    /// highlighted instead of parsing `source` again.
+    pub fn highlight<'a, S: HighlightSource + 'a>(
         &'a mut self,
         config: &'a HighlightConfiguration,
-        source: &'a [u8],
-        encoding: Option<u32>,
+        source: S,
+        tree: Option<&Tree>,
         cancellation_flag: Option<&'a AtomicUsize>,
         mut injection_callback: impl FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
     ) -> Result<impl Iterator<Item = Result<HighlightEvent, Error>> + 'a, Error> {
-        let source = SourceText::new(source, encoding);
+        let ranges = match tree {
+            Some(tree) if *tree.language() != config.language => {
+                return Err(Error::LanguageMismatch);
+            }
+            Some(tree) => tree.included_ranges(),
+            None => vec![Range {
+                start_byte: 0,
+                end_byte: usize::MAX,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(usize::MAX, usize::MAX),
+            }],
+        };
         let layers = HighlightIterLayer::new(
             source,
             None,
@@ -522,12 +515,8 @@ impl Highlighter {
             &mut injection_callback,
             config,
             0,
-            vec![Range {
-                start_byte: 0,
-                end_byte: usize::MAX,
-                start_point: Point::new(0, 0),
-                end_point: Point::new(usize::MAX, usize::MAX),
-            }],
+            ranges,
+            tree.cloned(),
         )?;
         assert_ne!(layers.len(), 0);
         let mut result = HighlightIter {
@@ -728,159 +717,163 @@ impl HighlightConfiguration {
     }
 }
 
-impl<'a> HighlightIterLayer<'a> {
+impl<'a, S: HighlightSource> HighlightIterLayer<'a, S> {
     /// Create a new 'layer' of highlighting for this document.
     ///
     /// In the event that the new layer contains "combined injections" (injections where multiple
     /// disjoint ranges are parsed as one syntax tree), these will be eagerly processed and
     /// added to the returned vector.
+    ///
+    /// If `tree` is given, the new layer uses it instead of parsing `source`.
     #[expect(
         clippy::too_many_arguments,
         reason = "all parameters are required for layer initialization"
     )]
     fn new<F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a>(
-        source: SourceText<'a>,
-        parent_name: Option<&'a str>,
+        source: S,
+        parent_name: Option<&str>,
         highlighter: &mut Highlighter,
         cancellation_flag: Option<&'a AtomicUsize>,
         injection_callback: &mut F,
         mut config: &'a HighlightConfiguration,
         mut depth: usize,
         mut ranges: Vec<Range>,
+        mut tree: Option<Tree>,
     ) -> Result<Vec<Self>, Error> {
         let mut result = Vec::with_capacity(1);
         let mut queue = Vec::new();
         loop {
-            if let Some(layer) = Self::build_layer(
-                source,
-                parent_name,
-                highlighter,
-                cancellation_flag,
-                injection_callback,
-                config,
-                depth,
-                ranges,
-                &mut queue,
-            )? {
-                result.push(layer);
+            let layer_tree = match tree.take() {
+                Some(tree) => Some(tree),
+                None => Self::parse(
+                    &mut highlighter.parser,
+                    &config.language,
+                    source,
+                    &ranges,
+                    cancellation_flag,
+                )?,
+            };
+            if let Some(tree) = layer_tree {
+                let mut cursor = highlighter.cursors.pop().unwrap_or_default();
+
+                // Process combined injections.
+                if let Some(combined_injections_query) = &config.combined_injections_query {
+                    let mut injections_by_pattern_index =
+                        vec![(None, Vec::new(), false); combined_injections_query.pattern_count()];
+                    let mut matches = cursor.matches(
+                        combined_injections_query,
+                        tree.root_node(),
+                        SourceText(source),
+                    );
+                    while let Some(mat) = matches.next() {
+                        let entry = &mut injections_by_pattern_index[mat.pattern_index];
+                        let (language_name, content_node, include_children) = injection_for_match(
+                            config,
+                            parent_name,
+                            combined_injections_query,
+                            mat,
+                            source,
+                        );
+                        if language_name.is_some() {
+                            entry.0 = language_name;
+                        }
+                        if let Some(content_node) = content_node {
+                            entry.1.push(content_node);
+                        }
+                        entry.2 = include_children;
+                    }
+                    for (lang_name, content_nodes, includes_children) in injections_by_pattern_index
+                    {
+                        if let (Some(lang_name), false) = (lang_name, content_nodes.is_empty())
+                            && let Some(next_config) = (injection_callback)(&lang_name)
+                        {
+                            let ranges =
+                                Self::intersect_ranges(&ranges, &content_nodes, includes_children);
+                            if !ranges.is_empty() {
+                                queue.push((next_config, depth + 1, ranges));
+                            }
+                        }
+                    }
+                }
+
+                // SAFETY:
+                // The `captures` iterator borrows the `Tree` and the `QueryCursor`, which
+                // prevents them from being moved. But both of these values are really just
+                // pointers, so it's actually ok to move them.
+                let tree_ref = unsafe { mem::transmute::<&Tree, &'static Tree>(&tree) };
+                let cursor_ref = unsafe {
+                    mem::transmute::<&mut QueryCursor, &'static mut QueryCursor>(&mut cursor)
+                };
+                let captures = Captures(cursor_ref.captures(
+                    &config.query,
+                    tree_ref.root_node(),
+                    SourceText(source),
+                ))
+                .peekable();
+
+                result.push(HighlightIterLayer {
+                    highlight_end_stack: Vec::new(),
+                    scope_stack: vec![LocalScope {
+                        inherits: false,
+                        range: 0..usize::MAX,
+                        local_defs: Vec::new(),
+                    }],
+                    cursor,
+                    depth,
+                    _tree: tree,
+                    captures,
+                    config,
+                    ranges,
+                });
             }
+
             if queue.is_empty() {
                 break;
             }
+
             let (next_config, next_depth, next_ranges) = queue.remove(0);
             config = next_config;
             depth = next_depth;
             ranges = next_ranges;
         }
+
         Ok(result)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "layer initialization and pending combined injections"
-    )]
-    fn build_layer<F: FnMut(&str) -> Option<&'a HighlightConfiguration>>(
-        source: SourceText<'a>,
-        parent_name: Option<&'a str>,
-        highlighter: &mut Highlighter,
-        cancellation_flag: Option<&'a AtomicUsize>,
-        injection_callback: &mut F,
-        config: &'a HighlightConfiguration,
-        depth: usize,
-        ranges: Vec<Range>,
-        queue: &mut Vec<(&'a HighlightConfiguration, usize, Vec<Range>)>,
-    ) -> Result<Option<Self>, Error> {
-        if highlighter.parser.set_included_ranges(&ranges).is_err() {
+    /// Parse the parts of `source` in `ranges`, or return `None` if the ranges are invalid.
+    fn parse(
+        parser: &mut Parser,
+        language: &Language,
+        source: S,
+        ranges: &[Range],
+        cancellation_flag: Option<&AtomicUsize>,
+    ) -> Result<Option<Tree>, Error> {
+        if parser.set_included_ranges(ranges).is_err() {
             return Ok(None);
         }
-        highlighter.parser.set_language(&config.language)?;
+        parser.set_language(language)?;
+
         let progress_callback = &mut |_: &ParseState| {
-            if cancellation_flag.is_some_and(|flag| flag.load(Ordering::SeqCst) != 0) {
-                return ControlFlow::Break(());
+            if let Some(cancellation_flag) = cancellation_flag {
+                if cancellation_flag.load(Ordering::SeqCst) != 0 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            } else {
+                ControlFlow::Continue(())
             }
-            ControlFlow::Continue(())
         };
         let parse_opts = ParseOptions::new().progress_callback(progress_callback);
-        let tree = source
-            .parse(&mut highlighter.parser, parse_opts)
-            .ok_or(Error::Cancelled)?;
-        let mut cursor = highlighter.cursors.pop().unwrap_or_default();
-        let combined = Self::combined_injections(source, parent_name, config, &mut cursor, &tree);
-        for (language, nodes, includes_children) in combined {
-            let Some(language) = language.filter(|_| !nodes.is_empty()) else {
-                continue;
-            };
-            let Some(next_config) = injection_callback(&language) else {
-                continue;
-            };
-            let next_ranges = Self::intersect_ranges(&ranges, &nodes, includes_children);
-            if !next_ranges.is_empty() {
-                queue.push((next_config, depth + 1, next_ranges));
-            }
-        }
-        // SAFETY:
-        // The `captures` iterator borrows the `Tree` and the `QueryCursor`, which
-        // prevents them from being moved. But both of these values are really just
-        // pointers, so it's actually ok to move them. Both capture types retain
-        // the same SourceText/SourceChunk generics and mirrored fields. Ordinary
-        // captures initializes the options wrapper to None; its pointer and
-        // PhantomData match the existing mirror. No options payload is moved.
-        let tree_ref = unsafe { mem::transmute::<&Tree, &'static Tree>(&tree) };
-        let cursor_ref =
-            unsafe { mem::transmute::<&mut QueryCursor, &'static mut QueryCursor>(&mut cursor) };
-        #[expect(
-            clippy::transmute_undefined_repr,
-            reason = "intentional transmute between mirror types"
-        )]
-        let captures =
-            unsafe {
-                std::mem::transmute::<QueryCaptures<_, _>, _QueryCaptures<_, _>>(
-                    cursor_ref.captures(&config.query, tree_ref.root_node(), source),
-                )
-            }
-            .peekable();
 
-        Ok(Some(HighlightIterLayer {
-            highlight_end_stack: Vec::new(),
-            scope_stack: vec![LocalScope {
-                inherits: false,
-                range: 0..usize::MAX,
-                local_defs: Vec::new(),
-            }],
-            cursor,
-            depth,
-            _tree: tree,
-            captures,
-            config,
-            ranges,
-        }))
-    }
-
-    fn combined_injections<'tree>(
-        source: SourceText<'a>,
-        parent_name: Option<&'a str>,
-        config: &'a HighlightConfiguration,
-        cursor: &mut QueryCursor,
-        tree: &'tree Tree,
-    ) -> Vec<(Option<Cow<'a, str>>, Vec<Node<'tree>>, bool)> {
-        let Some(query) = &config.combined_injections_query else {
-            return Vec::new();
+        let read = &mut |i: usize, _: Point| source.chunk_at(i);
+        let options = Some(parse_opts);
+        let tree = match source.encoding() {
+            Encoding::Utf8 => parser.parse_with_options(read, None, options),
+            Encoding::Utf16Le => parser.parse_custom_encoding::<Utf16Le, _, _>(read, None, options),
+            Encoding::Utf16Be => parser.parse_custom_encoding::<Utf16Be, _, _>(read, None, options),
         };
-        let mut injections = vec![(None, Vec::new(), false); query.pattern_count()];
-        let mut matches = cursor.matches(query, tree.root_node(), source);
-        while let Some(mat) = matches.next() {
-            let entry = &mut injections[mat.pattern_index];
-            let (language, node, include_children) =
-                injection_for_match(config, parent_name, query, mat, source);
-            if language.is_some() {
-                entry.0 = language;
-            }
-            if let Some(node) = node {
-                entry.1.push(node);
-            }
-            entry.2 = include_children;
-        }
-        injections
+        tree.map(Some).ok_or(Error::Cancelled)
     }
 
     // Compute the ranges that should be included when parsing an injection.
@@ -1002,9 +995,10 @@ impl<'a> HighlightIterLayer<'a> {
     }
 }
 
-impl<'a, F> HighlightIter<'a, F>
+impl<'a, F, S> HighlightIter<'a, F, S>
 where
     F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
+    S: HighlightSource,
 {
     fn emit_event(
         &mut self,
@@ -1049,7 +1043,7 @@ where
         }
     }
 
-    fn insert_layer(&mut self, mut layer: HighlightIterLayer<'a>) {
+    fn insert_layer(&mut self, mut layer: HighlightIterLayer<'a, S>) {
         if let Some(sort_key) = layer.sort_key() {
             let mut i = 1;
             while i < self.layers.len() {
@@ -1068,9 +1062,10 @@ where
     }
 }
 
-impl<'a, F> Iterator for HighlightIter<'a, F>
+impl<'a, F, S> Iterator for HighlightIter<'a, F, S>
 where
     F: FnMut(&str) -> Option<&'a HighlightConfiguration> + 'a,
+    S: HighlightSource,
 {
     type Item = Result<HighlightEvent, Error>;
 
@@ -1156,7 +1151,7 @@ where
                 if let (Some(language_name), Some(content_node)) = (language_name, content_node)
                     && let Some(config) = (self.injection_callback)(&language_name)
                 {
-                    let ranges = HighlightIterLayer::intersect_ranges(
+                    let ranges = HighlightIterLayer::<S>::intersect_ranges(
                         &self.layers[0].ranges,
                         &[content_node],
                         include_children,
@@ -1171,6 +1166,7 @@ where
                             config,
                             self.layers[0].depth + 1,
                             ranges,
+                            None,
                         ) {
                             Ok(layers) => {
                                 for layer in layers {
@@ -1215,9 +1211,10 @@ where
                 }
                 // If the node represents a definition, add a new definition to the
                 // local scope at the top of the scope stack.
-                else if Some(capture.index) == layer.config.local_def_capture_index {
+                else if Some(capture.index) == layer.config.local_def_capture_index
+                    && let Some(name) = name_bytes(self.source, range.clone())
+                {
                     reference_highlight = None;
-                    definition_highlight = None;
                     let scope = layer.scope_stack.last_mut().unwrap();
 
                     let mut value_range = 0..0;
@@ -1227,37 +1224,35 @@ where
                         }
                     }
 
-                    if let Some(name) = self.source.name_bytes(range.clone()) {
-                        scope.local_defs.push(LocalDef {
-                            name,
-                            value_range,
-                            highlight: None,
-                        });
-                        definition_highlight =
-                            scope.local_defs.last_mut().map(|s| &mut s.highlight);
-                    }
+                    scope.local_defs.push(LocalDef {
+                        name,
+                        value_range,
+                        highlight: None,
+                    });
+                    definition_highlight = scope.local_defs.last_mut().map(|s| &mut s.highlight);
                 }
                 // If the node represents a reference, then try to find the corresponding
                 // definition in the scope stack.
                 else if Some(capture.index) == layer.config.local_ref_capture_index
                     && definition_highlight.is_none()
+                    && let Some(name) = name_bytes(self.source, range.clone())
                 {
                     definition_highlight = None;
-                    if let Some(name) = self.source.name_bytes(range.clone()) {
-                        for scope in layer.scope_stack.iter().rev() {
-                            if let Some(highlight) = scope.local_defs.iter().rev().find_map(|def| {
-                                if def.name == name && range.start >= def.value_range.end {
-                                    Some(def.highlight)
-                                } else {
-                                    None
-                                }
-                            }) {
-                                reference_highlight = highlight;
-                                break;
+                    for scope in layer.scope_stack.iter().rev() {
+                        if let Some(highlight) = scope.local_defs.iter().rev().find_map(|def| {
+                            if def.name.as_ref() == name.as_ref()
+                                && range.start >= def.value_range.end
+                            {
+                                Some(def.highlight)
+                            } else {
+                                None
                             }
-                            if !scope.inherits {
-                                break;
-                            }
+                        }) {
+                            reference_highlight = highlight;
+                            break;
+                        }
+                        if !scope.inherits {
+                            break;
                         }
                     }
                 }
@@ -1363,20 +1358,6 @@ impl HtmlRenderer {
         self.line_offsets.push(0);
     }
 
-    pub fn render<F>(
-        &mut self,
-        highlighter: impl Iterator<Item = Result<HighlightEvent, Error>>,
-        source: &[u8],
-        attribute_callback: &F,
-    ) -> Result<(), Error>
-    where
-        F: Fn(Highlight, &mut Vec<u8>),
-    {
-        self.render_with_encoding(highlighter, source, None, attribute_callback)
-    }
-
-    /// Render source ranges in their submitted encoding as UTF-8 HTML. Line offsets
-    /// index the rendered HTML; malformed UTF-16 units are replaced with U+FFFD.
     pub fn render_with_encoding<F>(
         &mut self,
         highlighter: impl Iterator<Item = Result<HighlightEvent, Error>>,
@@ -1387,7 +1368,22 @@ impl HtmlRenderer {
     where
         F: Fn(Highlight, &mut Vec<u8>),
     {
-        let source = SourceText::new(source, encoding);
+        self.render(
+            highlighter,
+            Encoded(source, Encoding::from_input(encoding)),
+            attribute_callback,
+        )
+    }
+
+    pub fn render<F, S: HighlightSource>(
+        &mut self,
+        highlighter: impl Iterator<Item = Result<HighlightEvent, Error>>,
+        source: S,
+        attribute_callback: &F,
+    ) -> Result<(), Error>
+    where
+        F: Fn(Highlight, &mut Vec<u8>),
+    {
         let mut highlights = Vec::new();
         for event in highlighter {
             match event {
@@ -1400,7 +1396,8 @@ impl HtmlRenderer {
                     self.end_highlight();
                 }
                 Ok(HighlightEvent::Source { start, end }) => {
-                    self.add_text(source, start..end, &highlights, &attribute_callback);
+                    let text = source_utf8(source, start..end);
+                    self.add_text(text.as_ref(), &highlights, &attribute_callback);
                 }
                 Err(a) => return Err(a),
             }
@@ -1463,30 +1460,7 @@ impl HtmlRenderer {
         self.html.extend(b"</span>");
     }
 
-    fn add_text<F>(
-        &mut self,
-        source: SourceText,
-        range: ops::Range<usize>,
-        highlights: &[Highlight],
-        attribute_callback: &F,
-    ) where
-        F: Fn(Highlight, &mut Vec<u8>),
-    {
-        for chunk in source.chunks(range) {
-            for part in LossyUtf8::new(chunk.as_ref()) {
-                self.add_text_part(part, highlights, attribute_callback);
-            }
-        }
-    }
-    fn add_text_part<F>(&mut self, part: &str, highlights: &[Highlight], attribute_callback: &F)
-    where
-        F: Fn(Highlight, &mut Vec<u8>),
-    {
-        for c in part.bytes() {
-            self.add_text_byte(c, highlights, attribute_callback);
-        }
-    }
-    fn add_text_byte<F>(&mut self, c: u8, highlights: &[Highlight], attribute_callback: &F)
+    fn add_text<F>(&mut self, src: &[u8], highlights: &[Highlight], attribute_callback: &F)
     where
         F: Fn(Highlight, &mut Vec<u8>),
     {
@@ -1501,43 +1475,45 @@ impl HtmlRenderer {
             }
         }
 
-        // Don't render carriage return characters, but allow lone carriage returns (not
-        // followed by line feeds) to be styled via the attribute callback.
-        if c == b'\r' {
-            self.last_carriage_return = Some(self.html.len());
-            return;
-        }
-        if let Some(offset) = self.last_carriage_return.take()
-            && c != b'\n'
-        {
-            self.add_carriage_return(offset, attribute_callback);
-        }
+        for c in LossyUtf8::new(src).flat_map(|p| p.bytes()) {
+            // Don't render carriage return characters, but allow lone carriage returns (not
+            // followed by line feeds) to be styled via the attribute callback.
+            if c == b'\r' {
+                self.last_carriage_return = Some(self.html.len());
+                continue;
+            }
+            if let Some(offset) = self.last_carriage_return.take()
+                && c != b'\n'
+            {
+                self.add_carriage_return(offset, attribute_callback);
+            }
 
-        // At line boundaries, close and re-open all of the open tags.
-        if c == b'\n' {
-            for _ in highlights {
-                self.end_highlight();
+            // At line boundaries, close and re-open all of the open tags.
+            if c == b'\n' {
+                for _ in highlights {
+                    self.end_highlight();
+                }
+                self.html.push(c);
+                self.line_offsets.push(self.html.len() as u32);
+                for scope in highlights {
+                    self.start_highlight(*scope, attribute_callback);
+                }
+            } else if let Some(escape) = html_escape(c) {
+                self.html.extend_from_slice(escape);
+            } else {
+                self.html.push(c);
             }
-            self.html.push(c);
-            self.line_offsets.push(self.html.len() as u32);
-            for scope in highlights {
-                self.start_highlight(*scope, attribute_callback);
-            }
-        } else if let Some(escape) = html_escape(c) {
-            self.html.extend_from_slice(escape);
-        } else {
-            self.html.push(c);
         }
     }
 }
 
-fn injection_for_match<'a, 'tree>(
+fn injection_for_match<'a, S: HighlightSource>(
     config: &'a HighlightConfiguration,
     parent_name: Option<&'a str>,
     query: &'a Query,
-    query_match: &QueryMatch<'_, 'tree>,
-    source: SourceText<'a>,
-) -> (Option<Cow<'a, str>>, Option<Node<'tree>>, bool) {
+    query_match: &QueryMatch<'a, 'a>,
+    source: S,
+) -> (Option<Cow<'a, str>>, Option<Node<'a>>, bool) {
     let content_capture_index = config.injection_content_capture_index;
     let language_capture_index = config.injection_language_capture_index;
 
@@ -1547,7 +1523,7 @@ fn injection_for_match<'a, 'tree>(
     for capture in query_match.captures() {
         let index = Some(capture.index);
         if index == language_capture_index {
-            language_name = source.name_str(capture.node.byte_range());
+            language_name = name_str(source, capture.node.byte_range()).map(Cow::Owned);
         } else if index == content_capture_index {
             content_node = Some(capture.node);
         }
@@ -1601,11 +1577,11 @@ fn shrink_and_clear<T>(vec: &mut Vec<T>, capacity: usize) {
 mod tests {
     use super::*;
 
-    fn unit_bytes(units: &[u16], encoding: SourceEncoding) -> Vec<u8> {
+    fn unit_bytes(units: &[u16], encoding: Encoding) -> Vec<u8> {
         units
             .iter()
             .flat_map(|u| match encoding {
-                SourceEncoding::Utf16Le => u.to_le_bytes(),
+                Encoding::Utf16Le => u.to_le_bytes(),
                 _ => u.to_be_bytes(),
             })
             .collect()
@@ -1621,31 +1597,29 @@ mod tests {
             (&[0xdc00], (0xdc00, 2)),
             (&[], (-1, 0)),
         ];
-        for encoding in [SourceEncoding::Utf16Le, SourceEncoding::Utf16Be] {
+        for encoding in [Encoding::Utf16Le, Encoding::Utf16Be] {
             for (units, expected) in cases {
                 assert_eq!(
-                    decode_utf16_code_point(&unit_bytes(units, encoding), encoding),
+                    decode_utf16(&unit_bytes(units, encoding), encoding.unit_decoder()),
                     *expected
                 );
             }
-            assert_eq!(decode_utf16_code_point(&[0x61], encoding), (-1, 1));
+            assert_eq!(decode_utf16(&[0x61], encoding.unit_decoder()), (-1, 1));
         }
     }
 
     fn decoded(bytes: &[u8], encoding: u32) -> String {
-        let mut output = String::new();
-        for chunk in SourceText::new(bytes, Some(encoding)).chunks(0..bytes.len()) {
-            output.push_str(str::from_utf8(chunk.as_ref()).unwrap());
-        }
-        output
+        let mut output = Vec::new();
+        write_source_utf8(bytes, Some(encoding), 0..bytes.len(), &mut output).unwrap();
+        String::from_utf8(output).unwrap()
     }
 
     #[test]
     fn utf16_chunks_are_lossy_and_never_split_chars() {
         let text = format!("{}é", "😀".repeat(40));
         for (order, encoding) in [
-            (SourceEncoding::Utf16Le, ffi::TSInputEncodingUTF16LE),
-            (SourceEncoding::Utf16Be, ffi::TSInputEncodingUTF16BE),
+            (Encoding::Utf16Le, ffi::TSInputEncodingUTF16LE),
+            (Encoding::Utf16Be, ffi::TSInputEncodingUTF16BE),
         ] {
             let mut bytes = unit_bytes(&text.encode_utf16().collect::<Vec<_>>(), order);
             assert_eq!(decoded(&bytes, encoding), text);
@@ -1657,34 +1631,28 @@ mod tests {
 
     #[test]
     fn names_are_strict() {
-        let invalid = SourceText::new(b"\xff", None);
-        assert!(invalid.name_bytes(0..1).is_none());
-        assert!(invalid.name_str(0..1).is_none());
-        assert!(matches!(
-            SourceText::new(b"html", None).name_str(0..4),
-            Some(Cow::Borrowed("html"))
-        ));
-        for (order, encoding) in [
-            (SourceEncoding::Utf16Le, ffi::TSInputEncodingUTF16LE),
-            (SourceEncoding::Utf16Be, ffi::TSInputEncodingUTF16BE),
-        ] {
-            check_utf16_names(order, encoding);
+        let invalid = b"\xff";
+        assert!(name_bytes(invalid, 0..1).is_none());
+        assert!(name_str(invalid, 0..1).is_none());
+        assert_eq!(name_str(b"html", 0..4).as_deref(), Some("html"));
+        for order in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            check_utf16_names(order);
         }
     }
 
-    fn check_utf16_names(order: SourceEncoding, encoding: u32) {
+    fn check_utf16_names(order: Encoding) {
         for units in [&[0xd800][..], &[0xdc00, 0xd800]] {
             let bytes = unit_bytes(units, order);
-            let source = SourceText::new(&bytes, Some(encoding));
-            assert!(source.name_bytes(0..bytes.len()).is_none());
-            assert!(source.name_str(0..bytes.len()).is_none());
+            let source = Encoded(&bytes, order);
+            assert!(name_bytes(source, 0..bytes.len()).is_none());
+            assert!(name_str(source, 0..bytes.len()).is_none());
         }
         let bytes = unit_bytes(&[0x68, 0x74, 0x6d, 0x6c], order);
-        let source = SourceText::new(&bytes, Some(encoding));
-        assert_eq!(source.name_bytes(0..bytes.len()), Some(bytes.as_slice()));
-        assert!(matches!(source.name_str(0..bytes.len()), Some(Cow::Owned(s)) if s == "html"));
-        assert!(source.name_str(0..bytes.len() - 1).is_none());
-        assert!(source.name_bytes(0..bytes.len() - 1).is_none());
+        let source = Encoded(&bytes, order);
+        assert_eq!(name_bytes(source, 0..bytes.len()).unwrap().as_ref(), bytes);
+        assert_eq!(name_str(source, 0..bytes.len()).as_deref(), Some("html"));
+        assert!(name_str(source, 0..bytes.len() - 1).is_none());
+        assert!(name_bytes(source, 0..bytes.len() - 1).is_none());
     }
 
     #[test]
@@ -1693,8 +1661,8 @@ mod tests {
         write_source_utf8(b"a\xff", None, 0..2, &mut output).unwrap();
         assert_eq!(output, b"a\xff");
         for (order, encoding) in [
-            (SourceEncoding::Utf16Le, ffi::TSInputEncodingUTF16LE),
-            (SourceEncoding::Utf16Be, ffi::TSInputEncodingUTF16BE),
+            (Encoding::Utf16Le, ffi::TSInputEncodingUTF16LE),
+            (Encoding::Utf16Be, ffi::TSInputEncodingUTF16BE),
         ] {
             let mut bytes = unit_bytes(&[0xe9, 0xd83d, 0xde00], order);
             bytes.push(0);

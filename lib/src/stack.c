@@ -1,4 +1,5 @@
 #include "./alloc.h"
+#include "./attributes.h"
 #include "./language.h"
 #include "./subtree.h"
 #include "./array.h"
@@ -11,12 +12,6 @@
 #define MAX_LINK_COUNT 8
 #define MAX_NODE_POOL_SIZE 50
 #define MAX_ITERATOR_COUNT 64
-
-#if defined _WIN32 && !defined __GNUC__
-#define forceinline __forceinline
-#else
-#define forceinline static inline __attribute__((always_inline))
-#endif
 
 typedef struct StackNode StackNode;
 
@@ -127,7 +122,7 @@ recur:
 
 /// Get the number of nodes in the subtree, for the purpose of measuring
 /// how much progress has been made by a given version of the stack.
-static uint32_t stack__subtree_node_count(Subtree subtree) {
+static inline uint32_t stack__subtree_node_count(Subtree subtree) {
   uint32_t count = ts_subtree_visible_descendant_count(subtree);
   if (ts_subtree_visible(subtree)) count++;
 
@@ -165,7 +160,11 @@ static StackNode *stack_node_new(
     node->dynamic_precedence = previous_node->dynamic_precedence;
     node->node_count = previous_node->node_count;
 
-    if (subtree.ptr) {
+    if (subtree.data.is_inline) {
+      // An inline subtree is a leaf that is never missing. It adds only its size and visibility.
+      node->position = length_add(node->position, ts_subtree_total_size(subtree));
+      node->node_count += subtree.data.visible;
+    } else if (subtree.ptr) {
       node->error_cost += ts_subtree_error_cost(subtree);
       node->position = length_add(node->position, ts_subtree_total_size(subtree));
       node->node_count += stack__subtree_node_count(subtree);
@@ -201,6 +200,19 @@ static bool stack__subtree_is_equivalent(Subtree left, Subtree right) {
   );
 }
 
+// The last external token before the given node, which sets the external scanner state there.
+static Subtree stack_node_last_external_token(const StackNode *node) {
+  while (node->link_count > 0) {
+    // Every path to a node has the same scanner state, so follow each node's first link.
+    Subtree subtree = node->links[0].subtree;
+    if (subtree.ptr && ts_subtree_has_external_tokens(subtree)) {
+      return ts_subtree_last_external_token(subtree);
+    }
+    node = node->links[0].node;
+  }
+  return NULL_SUBTREE;
+}
+
 static void stack_node_add_link(
   StackNode *self,
   StackLink link,
@@ -229,11 +241,24 @@ static void stack_node_add_link(
         return;
       }
 
-      // If the previous nodes are mergeable, merge them recursively.
+      // If the previous nodes are mergeable, merge them recursively. Like stack versions, they
+      // must have the same external scanner state. This only needs checking when a link's subtree
+      // contains an external token, because this node and the node `link` belongs to already have
+      // the same scanner state.
       if (
         existing_link->node->state == link.node->state &&
         existing_link->node->position.bytes == link.node->position.bytes &&
-        existing_link->node->error_cost == link.node->error_cost
+        existing_link->node->error_cost == link.node->error_cost &&
+        (
+          (
+            !(existing_link->subtree.ptr && ts_subtree_has_external_tokens(existing_link->subtree)) &&
+            !(link.subtree.ptr && ts_subtree_has_external_tokens(link.subtree))
+          ) ||
+          ts_subtree_external_scanner_state_eq(
+            stack_node_last_external_token(existing_link->node),
+            stack_node_last_external_token(link.node)
+          )
+        )
       ) {
         for (uint32_t j = 0; j < link.node->link_count; j++) {
           stack_node_add_link(existing_link->node, link.node->links[j], subtree_pool);
@@ -526,7 +551,7 @@ void ts_stack_push(
   head->node = new_node;
 }
 
-forceinline StackAction pop_count_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction pop_count_callback(void *payload, const StackIterator *iterator) {
   uint32_t *goal_subtree_count = payload;
   if (iterator->subtree_count == *goal_subtree_count) {
     return StackActionPop | StackActionStop;
@@ -581,8 +606,26 @@ StackSliceArray ts_stack_pop_count(
   return stack__iter(self, version, pop_count_callback, &count, (int32_t)count);
 }
 
+static inline TS_ALWAYS_INLINE StackAction pop_one_callback(void *payload, const StackIterator *iterator) {
+  bool *found = payload;
+  if (*found) return StackActionStop;
+  if (iterator->subtree_count == 0) return StackActionNone;
+  *found = true;
+  return StackActionPop | StackActionStop;
+}
 
-forceinline StackAction pop_pending_callback(void *payload, const StackIterator *iterator) {
+bool ts_stack_pop_one(Stack *self, StackVersion version, SubtreeArray *subtrees) {
+  if (!stack__pop_in_place(self, version, 1)) {
+    bool found = false;
+    StackSliceArray pop = stack__iter(self, version, pop_one_callback, &found, 1);
+    if (pop.size == 0) return false;
+    ts_stack_renumber_version(self, array_front(&pop)->version, version);
+  }
+  *subtrees = array_front(&self->slices)->subtrees;
+  return true;
+}
+
+static inline TS_ALWAYS_INLINE StackAction pop_pending_callback(void *payload, const StackIterator *iterator) {
   (void)payload;
   if (iterator->subtree_count >= 1) {
     if (iterator->is_pending) {
@@ -604,7 +647,7 @@ StackSliceArray ts_stack_pop_pending(Stack *self, StackVersion version) {
   return pop;
 }
 
-forceinline StackAction pop_error_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction pop_error_callback(void *payload, const StackIterator *iterator) {
   if (iterator->subtrees.size > 0) {
     bool *found_error = payload;
     if (!*found_error && ts_subtree_is_error(*array_get(&iterator->subtrees, 0))) {
@@ -635,7 +678,7 @@ SubtreeArray ts_stack_pop_error(Stack *self, StackVersion version) {
   return (SubtreeArray) {.size = 0};
 }
 
-forceinline StackAction pop_all_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction pop_all_callback(void *payload, const StackIterator *iterator) {
   (void)payload;
   return iterator->node->link_count == 0 ? StackActionPop : StackActionNone;
 }
@@ -649,7 +692,7 @@ typedef struct {
   uint32_t max_depth;
 } SummarizeStackSession;
 
-forceinline StackAction summarize_stack_callback(void *payload, const StackIterator *iterator) {
+static inline TS_ALWAYS_INLINE StackAction summarize_stack_callback(void *payload, const StackIterator *iterator) {
   SummarizeStackSession *session = payload;
   TSStateId state = iterator->node->state;
   uint32_t depth = iterator->subtree_count;
@@ -954,5 +997,3 @@ bool ts_stack_print_dot_graph(Stack *self, const TSLanguage *language, FILE *f) 
   array_delete(&visited_nodes);
   return true;
 }
-
-#undef forceinline

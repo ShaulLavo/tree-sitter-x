@@ -1,16 +1,14 @@
-use std::{
-    collections::{VecDeque, hash_map::Entry},
-    mem,
-};
+use std::{collections::VecDeque, hash::BuildHasher as _};
 
+use hashbrown::{HashTable, hash_table};
 use log::debug;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::{coincident_tokens::CoincidentTokenIndex, token_conflicts::TokenConflictMap};
 use crate::{
     dedup::{SplitCriterion, split_state_id_groups},
     grammars::{LexicalGrammar, SyntaxGrammar},
-    nfa::{CharacterSet, NfaCursor},
+    nfa::{CharacterSet, NfaCursor, NfaState, NfaStateId},
     rules::{Symbol, SymbolView, TokenSet},
     strpool::StrPool,
     tables::{AdvanceAction, LexState, LexStateId, LexTable, ParseStateId, ParseTable},
@@ -22,6 +20,9 @@ pub struct LexTables {
     pub main_lex_table: LexTable,
     pub keyword_lex_table: LexTable,
     pub large_character_sets: Vec<(Option<Symbol>, CharacterSet)>,
+    /// The tokens that some lex state can return with separators at their start, where other lex
+    /// states skip those separators.
+    pub tokens_lexed_with_separators: TokenSet,
 }
 
 pub fn build_lex_table(
@@ -41,11 +42,14 @@ pub fn build_lex_table(
         LexTable::default()
     };
 
+    let empty_tokens = EmptyTokens::new(lexical_grammar);
+
     let mut parse_state_ids_by_token_set = Vec::<(TokenSet, Vec<ParseStateId>)>::new();
     for (i, state) in parse_table.states.iter().enumerate() {
         let tokens = state
             .terminal_entries
-            .keys()
+            .keys(&parse_table.symbol_lists)
+            .iter()
             .copied()
             .chain(state.reserved_words.iter())
             .filter_map(|token| match token.view() {
@@ -68,6 +72,7 @@ pub fn build_lex_table(
             if merge_token_set(
                 &mut entry.0,
                 &tokens,
+                &empty_tokens,
                 token_conflict_map,
                 coincident_token_index,
             ) {
@@ -90,7 +95,15 @@ pub fn build_lex_table(
         }
     }
 
-    let mut main_lex_table = mem::take(&mut builder.table);
+    let mut tokens_lexed_with_separators = builder.tokens_lexed_with_separators();
+    if let Some(word_token) = syntax_grammar.word_token
+        && tokens_lexed_with_separators.contains(word_token)
+    {
+        // A keyword is lexed as the word token.
+        tokens_lexed_with_separators.insert_all_terminals(keywords);
+    }
+
+    let mut main_lex_table = std::mem::take(&mut builder.table);
     minimize_lex_table(&mut main_lex_table, parse_table);
     sort_states(&mut main_lex_table, parse_table);
 
@@ -128,13 +141,13 @@ pub fn build_lex_table(
         main_lex_table,
         keyword_lex_table,
         large_character_sets,
+        tokens_lexed_with_separators,
     }
 }
 
 struct QueueEntry {
     state_id: LexStateId,
-    nfa_states: Vec<u32>,
-    eof_valid: bool,
+    nfa_states: Vec<NfaStateId>,
 }
 
 struct LexTableBuilder<'a> {
@@ -142,7 +155,8 @@ struct LexTableBuilder<'a> {
     cursor: NfaCursor<'a>,
     table: LexTable,
     state_queue: VecDeque<QueueEntry>,
-    state_ids_by_nfa_state_set: FxHashMap<(Vec<u32>, bool), LexStateId>,
+    state_ids_by_nfa_state_set: HashTable<(Vec<NfaStateId>, LexStateId)>,
+    eof_state_id: Option<LexStateId>,
 }
 
 impl<'a> LexTableBuilder<'a> {
@@ -152,28 +166,141 @@ impl<'a> LexTableBuilder<'a> {
             cursor: NfaCursor::new(&lexical_grammar.nfa, vec![]),
             table: LexTable::default(),
             state_queue: VecDeque::new(),
-            state_ids_by_nfa_state_set: FxHashMap::default(),
+            state_ids_by_nfa_state_set: HashTable::new(),
+            eof_state_id: None,
         }
+    }
+
+    /// The tokens that a state accepts after the lexer advanced over characters that the token's
+    /// threads took only as separators, with no skip since. Another token's content made the lexer
+    /// advance there, so the accepted token starts with those separators.
+    fn tokens_lexed_with_separators(&self) -> TokenSet {
+        let grammar = self.lexical_grammar;
+        let words = grammar.variables.len().div_ceil(64);
+        let state_count = self.table.states.len();
+        let mut nfa_states = vec![&[][..]; state_count];
+        for (states, state_id) in &self.state_ids_by_nfa_state_set {
+            nfa_states[*state_id as usize] = states.as_slice();
+        }
+
+        // For each state, a bit per token that some path reaches it with: the lexer advanced over
+        // characters that only that token's separator threads took. Allocated when a bit is set.
+        let mut tokens_with_separators = vec![Vec::<u64>::new(); state_count];
+        let mut queue = Vec::new();
+        let mut separator_only_chars = Vec::new();
+        for (state_id, state) in self.table.states.iter().enumerate() {
+            if !state
+                .advance_actions
+                .iter()
+                .any(|(_, action)| action.in_main_token)
+            {
+                continue;
+            }
+            separator_only_chars.clear();
+            for_each_token(grammar, nfa_states[state_id], |token, token_states| {
+                if !token_states.iter().any(|id| {
+                    matches!(
+                        grammar.nfa.states[id.index()],
+                        NfaState::Advance { is_sep: true, .. }
+                    )
+                }) {
+                    return;
+                }
+                let mut separators = CharacterSet::empty();
+                let mut content = CharacterSet::empty();
+                for &id in token_states {
+                    if let NfaState::Advance { chars, is_sep, .. } = &grammar.nfa.states[id.index()]
+                    {
+                        if *is_sep {
+                            separators = separators.add(chars);
+                        } else {
+                            content = content.add(chars);
+                        }
+                    }
+                }
+                let only_separators = separators.difference(content);
+                if !only_separators.is_empty() {
+                    separator_only_chars.push((token, only_separators));
+                }
+            });
+            for (chars, action) in &state.advance_actions {
+                if !action.in_main_token {
+                    continue;
+                }
+                let next = action.state as usize;
+                let mut changed = false;
+                for (token, only_separators) in &separator_only_chars {
+                    if only_separators.does_intersect(chars) {
+                        changed |= insert_token(&mut tokens_with_separators[next], words, *token);
+                    }
+                }
+                if changed {
+                    queue.push(next);
+                }
+            }
+        }
+
+        // A token keeps those separators along each advance after which it still has a thread.
+        let mut live_tokens = vec![None::<Vec<u64>>; state_count];
+        while let Some(state_id) = queue.pop() {
+            let from = tokens_with_separators[state_id].clone();
+            for (_, action) in &self.table.states[state_id].advance_actions {
+                if !action.in_main_token {
+                    continue;
+                }
+                let next = action.state as usize;
+                let live = live_tokens[next].get_or_insert_with(|| {
+                    let mut bits = Vec::new();
+                    for_each_token(grammar, nfa_states[next], |token, _| {
+                        insert_token(&mut bits, words, token);
+                    });
+                    bits
+                });
+                let to = &mut tokens_with_separators[next];
+                let mut changed = false;
+                for word in 0..words {
+                    let added = from[word]
+                        & live.get(word).copied().unwrap_or(0)
+                        & !to.get(word).copied().unwrap_or(0);
+                    if added != 0 {
+                        to.resize(words, 0);
+                        to[word] |= added;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    queue.push(next);
+                }
+            }
+        }
+
+        let mut result = TokenSet::new();
+        for (state, tokens) in self.table.states.iter().zip(&tokens_with_separators) {
+            if let Some(symbol) = state.accept_action
+                && let SymbolView::Terminal(index) = symbol.view()
+                && contains_token(tokens, usize::from(index))
+            {
+                result.insert(symbol);
+            }
+        }
+        result
     }
 
     fn reset(&mut self) {
         self.table = LexTable::default();
         self.state_queue.clear();
         self.state_ids_by_nfa_state_set.clear();
+        self.eof_state_id = None;
     }
 
     fn add_state_for_tokens(&mut self, tokens: &TokenSet, str_pool: &StrPool) -> LexStateId {
-        let mut eof_valid = false;
         let nfa_states = tokens
             .iter()
             .filter_map(|token| match token.view() {
                 SymbolView::Terminal(index) => {
                     Some(self.lexical_grammar.variables[usize::from(index)].start_state)
                 }
-                SymbolView::End => {
-                    eof_valid = true;
-                    None
-                }
+                SymbolView::End => Some(self.lexical_grammar.eof_start_state),
                 SymbolView::External(_)
                 | SymbolView::EndOfNonTerminalExtra
                 | SymbolView::NonTerminal(_) => {
@@ -181,7 +308,7 @@ impl<'a> LexTableBuilder<'a> {
                 }
             })
             .collect();
-        let (state_id, is_new) = self.add_state(nfa_states, eof_valid);
+        let (state_id, is_new) = self.add_state(nfa_states);
 
         if is_new {
             debug!(
@@ -203,39 +330,43 @@ impl<'a> LexTableBuilder<'a> {
         while let Some(QueueEntry {
             state_id,
             nfa_states,
-            eof_valid,
         }) = self.state_queue.pop_front()
         {
-            self.populate_state(state_id, nfa_states, eof_valid);
+            self.populate_state(state_id, nfa_states);
         }
         state_id
     }
 
-    fn add_state(&mut self, nfa_states: Vec<u32>, eof_valid: bool) -> (LexStateId, bool) {
+    fn add_state(&mut self, nfa_states: Vec<NfaStateId>) -> (LexStateId, bool) {
         self.cursor.reset(nfa_states);
-        match self
-            .state_ids_by_nfa_state_set
-            .entry((self.cursor.state_ids.clone(), eof_valid))
-        {
-            Entry::Occupied(o) => (*o.get(), false),
-            Entry::Vacant(v) => {
+        let nfa_states = &self.cursor.state_ids;
+        match self.state_ids_by_nfa_state_set.entry(
+            FxBuildHasher.hash_one(nfa_states),
+            |(set, _)| NfaStateId::slices_eq(set, nfa_states),
+            |(set, _)| FxBuildHasher.hash_one(set),
+        ) {
+            hash_table::Entry::Occupied(entry) => (entry.get().1, false),
+            hash_table::Entry::Vacant(entry) => {
                 let state_id = self.table.states.len() as u32;
                 self.table.states.push(LexState::default());
+                entry.insert((nfa_states.clone(), state_id));
                 self.state_queue.push_back(QueueEntry {
                     state_id,
-                    nfa_states: v.key().0.clone(),
-                    eof_valid,
+                    nfa_states: nfa_states.clone(),
                 });
-                v.insert(state_id);
                 (state_id, true)
             }
         }
     }
 
-    fn populate_state(&mut self, state_id: LexStateId, nfa_states: Vec<u32>, eof_valid: bool) {
+    fn populate_state(&mut self, state_id: LexStateId, nfa_states: Vec<NfaStateId>) {
         self.cursor.force_reset(nfa_states);
+        let eof_valid = self
+            .cursor
+            .state_ids
+            .iter()
+            .any(|&id| self.lexical_grammar.is_eof_nfa_state(id));
 
-        // The EOF state is represented as an empty list of NFA states.
         let mut completion = None;
         for (id, prec) in self.cursor.completions() {
             if let Some((prev_id, prev_precedence)) = completion
@@ -252,12 +383,19 @@ impl<'a> LexTableBuilder<'a> {
 
         let (transitions, has_sep) = self.cursor.transitions_and_any_sep();
 
-        // If EOF is a valid lookahead token, add a transition predicated on the null
-        // character that leads to the empty set of NFA states.
+        // If EOF is a valid lookahead token, add a transition to the EOF state, taken when `eof`
+        // is true.
         if eof_valid {
-            let (next_state_id, _) = self.add_state(Vec::new(), false);
+            let eof_state_id = *self.eof_state_id.get_or_insert_with(|| {
+                let eof_state_id = self.table.states.len() as LexStateId;
+                self.table.states.push(LexState {
+                    accept_action: Some(Symbol::End),
+                    ..LexState::default()
+                });
+                eof_state_id
+            });
             self.table.states[state_id as usize].eof_action = Some(AdvanceAction {
-                state: next_state_id,
+                state: eof_state_id,
                 in_main_token: true,
             });
         }
@@ -275,8 +413,13 @@ impl<'a> LexTableBuilder<'a> {
                 continue;
             }
 
-            let (next_state_id, _) =
-                self.add_state(transition.states, eof_valid && transition.is_separator);
+            // The end of input has no characters, so a character that isn't a separator rules it
+            // out.
+            let mut next_nfa_states = transition.states;
+            if !transition.is_separator {
+                next_nfa_states.retain(|&id| !self.lexical_grammar.is_eof_nfa_state(id));
+            }
+            let (next_state_id, _) = self.add_state(next_nfa_states);
             self.table.states[state_id as usize].advance_actions.push((
                 transition.characters,
                 AdvanceAction {
@@ -289,12 +432,43 @@ impl<'a> LexTableBuilder<'a> {
         if let Some((complete_id, _)) = completion {
             self.table.states[state_id as usize].accept_action =
                 Some(Symbol::terminal(complete_id));
-        } else if self.cursor.state_ids.is_empty() {
-            self.table.states[state_id as usize].accept_action = Some(Symbol::End);
         }
     }
 }
 
+/// Calls `f` with each token that has a thread in `states`, and that token's states. A token's NFA
+/// states have consecutive ids, so sorted states come grouped by token.
+fn for_each_token(
+    grammar: &LexicalGrammar,
+    states: &[NfaStateId],
+    mut f: impl FnMut(usize, &[NfaStateId]),
+) {
+    let mut start = 0;
+    while start < states.len() && !grammar.is_eof_nfa_state(states[start]) {
+        let token = grammar.variable_index_for_nfa_state(states[start]);
+        let last_id = grammar.variables[token].start_state;
+        let end = start + states[start..].partition_point(|&id| id <= last_id);
+        f(token, &states[start..end]);
+        start = end;
+    }
+}
+
+/// Sets `token`'s bit in `bits`, which holds a bit per token in `words` words once any is set.
+/// Returns whether the bit was unset.
+fn insert_token(bits: &mut Vec<u64>, words: usize, token: usize) -> bool {
+    bits.resize(words, 0);
+    let bit = 1 << (token % 64);
+    let was_unset = bits[token / 64] & bit == 0;
+    bits[token / 64] |= bit;
+    was_unset
+}
+
+fn contains_token(bits: &[u64], token: usize) -> bool {
+    bits.get(token / 64)
+        .is_some_and(|word| word & (1 << (token % 64)) != 0)
+}
+
+#[inline]
 fn check_token_conflicts(
     i: usize,
     set_without_terminal: &TokenSet,
@@ -325,12 +499,88 @@ fn check_token_conflicts(
     false
 }
 
+/// The tokens that can match the empty string, and what decides whether they let two token sets
+/// share a lex state.
+struct EmptyTokens {
+    /// The tokens that can match the empty string.
+    tokens: TokenSet,
+    /// The tokens, and `End`, that the lexer can skip separators before.
+    after_separators: TokenSet,
+}
+
+impl EmptyTokens {
+    fn new(grammar: &LexicalGrammar) -> Self {
+        let mut tokens = TokenSet::new();
+        let mut after_separators = TokenSet::new();
+        let mut reached = Vec::new();
+        for (i, variable) in grammar.variables.iter().enumerate() {
+            if grammar.token_matches_empty(i, &mut reached) {
+                tokens.insert(Symbol::terminal(i));
+            }
+            if grammar.can_skip_separators(variable.start_state, &mut reached) {
+                after_separators.insert(Symbol::terminal(i));
+            }
+        }
+        if grammar.can_skip_separators(grammar.eof_start_state, &mut reached) {
+            after_separators.insert(Symbol::End);
+        }
+        Self {
+            tokens,
+            after_separators,
+        }
+    }
+
+    /// Whether `a` and `b` sharing a lex state would change what the lexer returns for one of them,
+    /// because of a token that can match the empty string:
+    /// - One has such a token that the other lacks. The lexer accepts it before reading a
+    ///   character, which can keep it from skipping separators or lexing the other set's tokens.
+    /// - Both have such tokens, and only one has `End`, which the lexer returns instead of them at
+    ///   the end of input.
+    /// - Both have such tokens, and only one has separators. With separators, the lexer prefers
+    ///   such a token over the other tokens of the same precedence.
+    fn prevent_merge(&self, a: &TokenSet, b: &TokenSet) -> bool {
+        let a_words = a.terminal_bits_words();
+        let b_words = b.terminal_bits_words();
+        let word = |words: &[u64], i: usize| words.get(i).copied().unwrap_or(0);
+        let mut differ = false;
+        let mut has_empty = false;
+        for (i, &empty) in self.tokens.terminal_bits_words().iter().enumerate() {
+            let a_empty = word(a_words, i) & empty;
+            differ |= a_empty != word(b_words, i) & empty;
+            has_empty |= a_empty != 0;
+        }
+        if differ {
+            return true;
+        }
+        if !has_empty {
+            return false;
+        }
+        a.contains(Symbol::End) != b.contains(Symbol::End)
+            || self.has_separators(a) != self.has_separators(b)
+    }
+
+    /// Whether the lexer can skip separators before a token in `set`.
+    fn has_separators(&self, set: &TokenSet) -> bool {
+        (set.contains(Symbol::End) && self.after_separators.contains(Symbol::End))
+            || set
+                .terminal_bits_words()
+                .iter()
+                .zip(self.after_separators.terminal_bits_words())
+                .any(|(set_word, after_word)| set_word & after_word != 0)
+    }
+}
+
 fn merge_token_set(
     tokens: &mut TokenSet,
     other: &TokenSet,
+    empty_tokens: &EmptyTokens,
     token_conflict_map: &TokenConflictMap,
     coincident_token_index: &CoincidentTokenIndex,
 ) -> bool {
+    if empty_tokens.prevent_merge(tokens, other) {
+        return false;
+    }
+
     if tokens
         .terminals()
         .map(usize::from)
@@ -406,7 +656,7 @@ fn minimize_lex_table(table: &mut LexTable, parse_table: &mut ParseTable) {
     let mut new_states = Vec::with_capacity(state_ids_by_group_id.len());
     for state_ids in &state_ids_by_group_id {
         let mut new_state = LexState::default();
-        mem::swap(&mut new_state, &mut table.states[state_ids[0] as usize]);
+        std::mem::swap(&mut new_state, &mut table.states[state_ids[0] as usize]);
 
         for (_, advance_action) in &mut new_state.advance_actions {
             advance_action.state = group_ids_by_state_id[advance_action.state as usize];
@@ -481,7 +731,7 @@ fn sort_states(table: &mut LexTable, parse_table: &mut ParseTable) {
         .iter()
         .map(|old_id| {
             let mut state = LexState::default();
-            mem::swap(&mut state, &mut table.states[*old_id]);
+            std::mem::swap(&mut state, &mut table.states[*old_id]);
             for (_, advance_action) in &mut state.advance_actions {
                 advance_action.state = new_ids_by_old_id[advance_action.state as usize];
             }

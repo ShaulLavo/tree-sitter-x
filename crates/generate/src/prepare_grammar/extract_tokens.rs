@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
+    Diagnostic,
     grammars::{ExternalToken, InputGrammar, LexicalGrammar, VariableType},
     prepare_grammar::{
         LexicalToken,
@@ -20,9 +21,7 @@ pub enum ExtractTokensError {
     #[error(
         "The rule `{0}` contains an empty string.
 
-Tree-sitter does not support syntactic rules that contain an empty string
-unless they are used only as the grammar's start rule.
-"
+Tree-sitter does not support syntactic rules that contain an empty string."
     )]
     EmptyString(Box<str>),
     #[error("Terminal rule '{0}' cannot be used as a supertype")]
@@ -96,7 +95,6 @@ impl TokenExtractor {
         string_name: Option<StrId>,
         var_name: Option<StrId>,
         aux_token_count: &mut u32,
-        is_first: bool,
     ) -> ExtractTokensResult<u32> {
         let hash = pool.subtree_hash(token_root);
         if let Some(candidates) = self.memo.get(&hash) {
@@ -108,7 +106,7 @@ impl TokenExtractor {
             }
         }
         let (name, kind) = if let Some(sid) = string_name {
-            if pool.resolve(sid).is_empty() && !is_first {
+            if pool.resolve(sid).is_empty() {
                 Err(ExtractTokensError::EmptyString(
                     var_name.map_or_else(Box::default, |v| pool.resolve(v).to_string().into()),
                 ))?;
@@ -143,7 +141,6 @@ impl TokenExtractor {
         pool: &mut RulePool,
         root: RuleId,
         var_name: Option<StrId>,
-        is_first: bool,
         stack: &mut Vec<RuleId>,
     ) -> ExtractTokensResult<()> {
         let mut aux_token_count = 0;
@@ -152,25 +149,12 @@ impl TokenExtractor {
         while let Some(id) = stack.pop() {
             match pool.node(id) {
                 Rule::String(sid) => {
-                    let i = self.extract_token(
-                        pool,
-                        id,
-                        Some(sid),
-                        var_name,
-                        &mut aux_token_count,
-                        is_first,
-                    )?;
+                    let i =
+                        self.extract_token(pool, id, Some(sid), var_name, &mut aux_token_count)?;
                     self.rewrites.push((id, i));
                 }
                 Rule::Pattern(..) => {
-                    let i = self.extract_token(
-                        pool,
-                        id,
-                        None,
-                        var_name,
-                        &mut aux_token_count,
-                        is_first,
-                    )?;
+                    let i = self.extract_token(pool, id, None, var_name, &mut aux_token_count)?;
                     self.rewrites.push((id, i));
                 }
                 Rule::Metadata { params, rule } => {
@@ -195,7 +179,6 @@ impl TokenExtractor {
                             string_name,
                             var_name,
                             &mut aux_token_count,
-                            is_first,
                         )?;
                         self.rewrites.push((id, i));
                     } else {
@@ -272,6 +255,7 @@ impl PendingTokenExtraction<'_> {
     /// renumber the remaining syntax symbols.
     pub(super) fn expand_and_commit(
         self,
+        diagnostics: &mut Vec<Diagnostic>,
     ) -> ExpandTokensResult<(ExtractedGrammarMeta, LexicalGrammar)> {
         let Self {
             grammar,
@@ -284,8 +268,12 @@ impl PendingTokenExtraction<'_> {
             mut stack,
         } = self;
 
-        let lexical_grammar =
-            expand_tokens(&mut grammar.pool, &lexical_variables, &separator_roots)?;
+        let lexical_grammar = expand_tokens(
+            &mut grammar.pool,
+            &lexical_variables,
+            &separator_roots,
+            diagnostics,
+        )?;
 
         for (id, token_index) in rewrites {
             grammar
@@ -342,11 +330,11 @@ pub(super) fn extract_tokens<'g>(
     let mut extractor = TokenExtractor::default();
     let mut stack = Vec::new();
 
-    for (i, v) in g.variables.iter().enumerate() {
-        extractor.extract_in_root(&mut g.pool, v.root, Some(v.name), i == 0, &mut stack)?;
+    for v in &g.variables {
+        extractor.extract_in_root(&mut g.pool, v.root, Some(v.name), &mut stack)?;
     }
     for (&root, &(name, _)) in g.external_roots.iter().zip(&interned.external_tokens) {
-        extractor.extract_in_root(&mut g.pool, root, name, false, &mut stack)?;
+        extractor.extract_in_root(&mut g.pool, root, name, &mut stack)?;
     }
     extractor.finalize_rewrites();
 
@@ -654,7 +642,7 @@ mod test {
             assert!(pool.subtree_eq(roots[3], e3));
         }
 
-        let (ext, lexical_grammar) = pending.expand_and_commit().unwrap();
+        let (ext, lexical_grammar) = pending.expand_and_commit(&mut Vec::new()).unwrap();
 
         // rule_1 was absorbed into the lexical grammar, rule_0, rule_2, and rule_3 remain
         let names = grammar
@@ -742,7 +730,7 @@ mod test {
         let expected = str(&mut pending.grammar.pool, "hello");
         assert!(pending.grammar.pool.subtree_eq(root, expected));
 
-        let (_, lexical_grammar) = pending.expand_and_commit().unwrap();
+        let (_, lexical_grammar) = pending.expand_and_commit(&mut Vec::new()).unwrap();
 
         let names = grammar
             .variables
@@ -795,7 +783,7 @@ mod test {
         let expected = str(&mut pending.grammar.pool, " ");
         assert!(pending.grammar.pool.subtree_eq(separator_root, expected));
 
-        let (ext, _) = pending.expand_and_commit().unwrap();
+        let (ext, _) = pending.expand_and_commit(&mut Vec::new()).unwrap();
         assert_eq!(ext.extra_symbols, [Symbol::terminal(1)]);
     }
 
@@ -924,7 +912,7 @@ mod test {
         let expected = str(&mut pending.grammar.pool, "a");
         assert!(pending.grammar.pool.subtree_eq(root, expected));
 
-        let (ext, lexical_grammar) = pending.expand_and_commit().unwrap();
+        let (ext, lexical_grammar) = pending.expand_and_commit(&mut Vec::new()).unwrap();
 
         let names = grammar
             .variables
@@ -954,7 +942,7 @@ mod test {
 
     #[test]
     fn test_extraction_with_empty_string() {
-        // An empty string outside the start rule is an error.
+        // An empty string in any rule is an error.
         let mut pool = RulePool::default();
         let r0 = n_sym(&mut pool, "_rule_1");
         let r1 = str(&mut pool, "");
@@ -966,7 +954,20 @@ mod test {
         let mut grammar = pool_grammar(pool, variables);
         assert_eq!(
             extract(&mut grammar).unwrap_err(),
-            ExtractTokensError::EmptyString("_rule_1".to_string().into())
+            ExtractTokensError::EmptyString("_rule_1".into())
+        );
+
+        // In the start rule
+        let mut pool = RulePool::default();
+        let r0 = str(&mut pool, "");
+        let variables = vec![Variable {
+            name: pool.intern("rule_0"),
+            root: r0,
+        }];
+        let mut grammar = pool_grammar(pool, variables);
+        assert_eq!(
+            extract(&mut grammar).unwrap_err(),
+            ExtractTokensError::EmptyString("rule_0".into())
         );
     }
 
@@ -1007,6 +1008,6 @@ mod test {
         g: &mut InputGrammar,
     ) -> ExtractTokensResult<(ExtractedGrammarMeta, LexicalGrammar)> {
         let pending = extract_pending(g)?;
-        Ok(pending.expand_and_commit().unwrap())
+        Ok(pending.expand_and_commit(&mut Vec::new()).unwrap())
     }
 }

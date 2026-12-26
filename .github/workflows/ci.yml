@@ -146,7 +146,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
 
@@ -170,18 +170,18 @@ jobs:
           components: clippy, rustfmt
 
       - name: Set up pinned nightly Rust toolchain
-        run: rustup toolchain install nightly-2026-09-03 --profile minimal --component rustfmt,clippy
+        run: rustup toolchain install nightly-2026-12-12 --profile minimal --component rustfmt,clippy
 
       - uses: ./.github/actions/rust-build-cache
 
       - name: Lint Rust files
-        run: bash .github/scripts/record-gate.sh rust-lint "make lint passed" bash scripts/with-build-cache.sh make lint RUSTFMT_TOOLCHAIN=nightly-2026-09-03
+        run: bash .github/scripts/record-gate.sh rust-lint "make lint passed" bash scripts/with-build-cache.sh make lint RUSTFMT_TOOLCHAIN=nightly-2026-12-12
 
       - name: Check formatting with nightly rustfmt
-        run: bash .github/scripts/record-gate.sh rustfmt "nightly rustfmt passed" cargo +nightly-2026-09-03 fmt --all --check
+        run: bash .github/scripts/record-gate.sh rustfmt "nightly rustfmt passed" cargo +nightly-2026-12-12 fmt --all --check
 
       - name: Lint Rust files with nightly clippy
-        run: bash .github/scripts/record-gate.sh clippy "nightly clippy passed" bash scripts/with-build-cache.sh cargo +nightly-2026-09-03 clippy --workspace --all-targets -- -D warnings
+        run: bash .github/scripts/record-gate.sh clippy "nightly clippy passed" bash scripts/with-build-cache.sh cargo +nightly-2026-12-12 clippy --workspace --all-targets -- -D warnings
 
       - name: Install Taplo
         uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2
@@ -268,10 +268,18 @@ jobs:
 
       # rustdoc's JSON output is nightly-only and unstable
       - name: Set up pinned nightly Rust toolchain
-        run: rustup toolchain install nightly-2026-09-03 --profile minimal
+        run: rustup toolchain install nightly-2026-12-12 --profile minimal
 
       - name: Check regex error kinds
         run: cargo xtask check-regex-error-kinds
+
+      - name: Check test summary schema
+        if: ${{ !cancelled() }}
+        run: |
+          cargo xtask generate-test-schema
+          git diff --exit-code docs/src/assets/schemas/test-summary.schema.json
+        env:
+          RUSTFLAGS: ${{ env.RUSTFLAGS }} --cfg json_schema
 
       - name: Check Wasm stdlib
         if: ${{ !cancelled() }}
