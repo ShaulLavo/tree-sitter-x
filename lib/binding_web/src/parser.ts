@@ -173,6 +173,10 @@ export class Parser {
     this[1] = 0;
   }
 
+  [Symbol.dispose](): void {
+    this.delete();
+  }
+
   /**
    * Set the language that the parser should use for parsing.
    *

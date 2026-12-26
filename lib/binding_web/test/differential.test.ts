@@ -97,6 +97,19 @@ beforeAll(async () => {
 });
 
 describe('differential against upstream web-tree-sitter', () => {
+  it('preserves alternative guarantees across different Ruby analysis stack depths', async () => {
+    const bytes = readFileSync(path.join(root, 'target/release/tree-sitter-ruby.wasm'));
+    const source = '(method name: [(identifier) (constant)] @function.method)';
+    const query = new ours.Query(await ours.Language.load(bytes), source);
+    const reference = new upstream.Query(await upstream.Language.load(bytes), source);
+    try {
+      checkAnalysis(source, query, reference);
+    } finally {
+      query.delete();
+      reference.delete();
+    }
+  });
+
   for (const [name, repository] of GRAMMARS) {
     it(name, async () => {
       const bytes = readFileSync(path.join(root, `target/release/tree-sitter-${name}.wasm`));

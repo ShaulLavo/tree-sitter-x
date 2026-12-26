@@ -227,6 +227,18 @@ describe('Parser', () => {
     }
   });
 
+  it('deletes a parsed tree when its using scope exits', () => {
+    parser.setLanguage(JavaScript);
+    const tree = parser.parse('a + b');
+    const deleteTree = vi.spyOn(tree!, 'delete');
+    {
+      using scopedTree = tree;
+      expect(scopedTree?.rootNode.text).toBe('a + b');
+      expect(deleteTree).not.toHaveBeenCalled();
+    }
+    expect(deleteTree).toHaveBeenCalledTimes(1);
+  });
+
   describe('.setLanguage', () => {
     it('allows setting the language to null', () => {
       expect(parser.language).toBeNull();

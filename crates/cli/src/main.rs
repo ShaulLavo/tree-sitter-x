@@ -124,8 +124,9 @@ struct Generate {
     /// The path to output the generated source files
     #[arg(long, short, value_name = "DIRECTORY")]
     pub output: Option<PathBuf>,
-    /// Produce a report of the states for the given rule, use `-` to report every rule
-    #[arg(long, conflicts_with = "json_summary")]
+    /// Produce a report of the states for the given rule, use `-` to report only the state count
+    /// of each rule, or `*` to report the states of every rule
+    #[arg(long, value_name = "RULE", conflicts_with = "json_summary")]
     pub report_states_for_rule: Option<String>,
     /// Report conflicts in a JSON format
     #[arg(long, conflicts_with = "report_states_for_rule")]
@@ -618,13 +619,11 @@ pub enum Shell {
 /// Complete `action` if the wasm feature is enabled, otherwise return an error
 macro_rules! checked_wasm {
     ($action:block) => {
-        #[cfg(feature = "wasm")]
-        {
-            $action
-        }
-        #[cfg(not(feature = "wasm"))]
-        {
-            Err(anyhow!("--wasm flag specified, but this build of tree-sitter-cli does not include the wasm feature"))?;
+        cfg_select! {
+            feature = "wasm" => $action
+            _ => {
+                Err(anyhow!("--wasm flag specified, but this build of tree-sitter-cli does not include the wasm feature"))?;
+            }
         }
     };
 }
@@ -1333,8 +1332,7 @@ impl Test {
         parser.set_language(language)?;
 
         let test_dir = current_dir.join("test");
-        let mut test_summary =
-            TestSummary::new(stat, self.update, self.overview_only, self.json_summary);
+        let mut test_summary = TestSummary::new(stat, self.update, self.overview_only);
         test_summary.use_markers = self.show_diff_markers;
 
         // Run the corpus tests. Look for them in `test/corpus`.
@@ -1351,7 +1349,6 @@ impl Test {
                 open_log: self.open_log,
                 languages: languages.iter().map(|(l, n)| (n.as_str(), l)).collect(),
                 show_fields: self.show_fields,
-                overview_only: self.overview_only,
             };
 
             check_test(
@@ -1436,9 +1433,7 @@ impl Test {
                         }
                     })
                     .collect::<Vec<_>>();
-                if !entries.is_empty() {
-                    test_summary.query_results.add_group(stem);
-                }
+                test_summary.query_results.begin_group(stem);
 
                 test_summary.test_num = 1;
                 let opts = QueryFileOptions::default();
@@ -1457,9 +1452,7 @@ impl Test {
                         self.json_summary,
                     )?;
                 }
-                if !entries.is_empty() {
-                    test_summary.query_results.pop_traversal();
-                }
+                test_summary.query_results.end_group();
             }
         }
         test_summary.test_num = 1;
@@ -1680,9 +1673,9 @@ impl Highlight {
         }
 
         let encoding = self.encoding.map(|e| match e {
-            Encoding::Utf8 => ffi::TSInputEncodingUTF8,
-            Encoding::Utf16LE => ffi::TSInputEncodingUTF16LE,
-            Encoding::Utf16BE => ffi::TSInputEncodingUTF16BE,
+            Encoding::Utf8 => tree_sitter_highlight::Encoding::Utf8,
+            Encoding::Utf16LE => tree_sitter_highlight::Encoding::Utf16Le,
+            Encoding::Utf16BE => tree_sitter_highlight::Encoding::Utf16Be,
         });
 
         let style = if self.css_classes {

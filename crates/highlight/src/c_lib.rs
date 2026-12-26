@@ -4,9 +4,11 @@ use std::{
 };
 
 use regex::Regex;
-use tree_sitter::{Language, ffi};
+use tree_sitter::Language;
 
-use super::{Error, Highlight, HighlightConfiguration, Highlighter, HtmlRenderer};
+use super::{
+    Encoded, Encoding, Error, Highlight, HighlightConfiguration, Highlighter, HtmlRenderer,
+};
 
 pub struct TSHighlighter {
     pub languages: HashMap<String, (Option<Regex>, HighlightConfiguration)>,
@@ -275,12 +277,15 @@ pub unsafe extern "C" fn ts_highlighter_highlight(
     cancellation_flag: *const AtomicUsize,
 ) -> ErrorCode {
     unsafe {
-        let this = unwrap_ptr(this);
-        let output = unwrap_mut_ptr(output);
-        let scope_name = unwrap(CStr::from_ptr(scope_name).to_str());
-        let source_code = slice::from_raw_parts(source_code.cast::<u8>(), source_code_len as usize);
-        let cancellation_flag = cancellation_flag.as_ref();
-        this.highlight(source_code, None, scope_name, output, cancellation_flag)
+        highlight_encoded(
+            this,
+            scope_name,
+            source_code,
+            source_code_len,
+            output,
+            cancellation_flag,
+            None,
+        )
     }
 }
 
@@ -304,17 +309,14 @@ pub unsafe extern "C" fn ts_highlighter_highlight_utf16_le(
     cancellation_flag: *const AtomicUsize,
 ) -> ErrorCode {
     unsafe {
-        let this = unwrap_ptr(this);
-        let output = unwrap_mut_ptr(output);
-        let scope_name = unwrap(CStr::from_ptr(scope_name).to_str());
-        let source_code = slice::from_raw_parts(source_code.cast::<u8>(), source_code_len as usize);
-        let cancellation_flag = cancellation_flag.as_ref();
-        this.highlight(
-            source_code,
-            Some(ffi::TSInputEncodingUTF16LE),
+        highlight_encoded(
+            this,
             scope_name,
+            source_code,
+            source_code_len,
             output,
             cancellation_flag,
+            Some(Encoding::Utf16Le),
         )
     }
 }
@@ -339,18 +341,34 @@ pub unsafe extern "C" fn ts_highlighter_highlight_utf16_be(
     cancellation_flag: *const AtomicUsize,
 ) -> ErrorCode {
     unsafe {
+        highlight_encoded(
+            this,
+            scope_name,
+            source_code,
+            source_code_len,
+            output,
+            cancellation_flag,
+            Some(Encoding::Utf16Be),
+        )
+    }
+}
+
+unsafe fn highlight_encoded(
+    this: *const TSHighlighter,
+    scope_name: *const c_char,
+    source_code: *const c_char,
+    source_code_len: u32,
+    output: *mut TSHighlightBuffer,
+    cancellation_flag: *const AtomicUsize,
+    encoding: Option<Encoding>,
+) -> ErrorCode {
+    unsafe {
         let this = unwrap_ptr(this);
         let output = unwrap_mut_ptr(output);
         let scope_name = unwrap(CStr::from_ptr(scope_name).to_str());
         let source_code = slice::from_raw_parts(source_code.cast::<u8>(), source_code_len as usize);
         let cancellation_flag = cancellation_flag.as_ref();
-        this.highlight(
-            source_code,
-            Some(ffi::TSInputEncodingUTF16BE),
-            scope_name,
-            output,
-            cancellation_flag,
-        )
+        this.highlight(source_code, encoding, scope_name, output, cancellation_flag)
     }
 }
 
@@ -358,7 +376,7 @@ impl TSHighlighter {
     fn highlight(
         &self,
         source_code: &[u8],
-        encoding: Option<tree_sitter::ffi::TSInputEncoding>,
+        encoding: Option<Encoding>,
         scope_name: &str,
         output: &mut TSHighlightBuffer,
         cancellation_flag: Option<&AtomicUsize>,
@@ -381,20 +399,21 @@ impl TSHighlighter {
         let encoding = match encoding {
             None if source_code.len() >= 2 => {
                 if is_utf16_le_bom(&source_code[0..2]) {
-                    Some(tree_sitter::ffi::TSInputEncodingUTF16LE)
+                    Some(Encoding::Utf16Le)
                 } else if is_utf16_be_bom(&source_code[0..2]) {
-                    Some(tree_sitter::ffi::TSInputEncodingUTF16BE)
+                    Some(Encoding::Utf16Be)
                 } else {
                     None
                 }
             }
             _ => encoding,
         };
+        let source = Encoded(source_code, encoding.unwrap_or_default());
 
         let highlights = output.highlighter.highlight(
             configuration,
-            source_code,
-            encoding,
+            source,
+            None,
             cancellation_flag,
             move |injection_string| {
                 languages.values().find_map(|(injection_regex, config)| {
@@ -414,17 +433,14 @@ impl TSHighlighter {
             output
                 .renderer
                 .set_carriage_return_highlight(self.carriage_return_index.map(Highlight));
-            let result = output.renderer.render_with_encoding(
-                highlights,
-                source_code,
-                encoding,
-                &|s, out| {
-                    out.extend(self.attribute_strings[s.0]);
-                },
-            );
+            let result = output.renderer.render(highlights, source, &|s, out| {
+                out.extend(self.attribute_strings[s.0]);
+            });
             match result {
                 Err(Error::Cancelled | Error::Unknown) => ErrorCode::Timeout,
-                Err(Error::InvalidLanguage(_)) => ErrorCode::InvalidLanguage,
+                Err(Error::InvalidLanguage(_) | Error::LanguageMismatch) => {
+                    ErrorCode::InvalidLanguage
+                }
                 Ok(()) => ErrorCode::Ok,
             }
         } else {

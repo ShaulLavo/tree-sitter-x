@@ -12,7 +12,7 @@ to parse, to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tree-sitter-highlight = "0.25.4"
+tree-sitter-highlight = "0.28.0"
 tree-sitter-javascript = "0.23.1"
 ```
 
@@ -88,7 +88,8 @@ use tree_sitter_highlight::HighlightEvent;
 let highlights = highlighter.highlight(
     &javascript_config,
     b"const x = new Y();",
-    None,
+    None, // syntax tree
+    None, // cancellation flag
     |_| None
 ).unwrap();
 
@@ -110,3 +111,11 @@ for event in highlights {
 The last parameter to `highlight` is a _language injection_ callback. This allows
 other languages to be retrieved when Tree-sitter detects an embedded document
 (for example, a piece of JavaScript code inside a `script` tag within HTML).
+
+The source can be anything that implements `HighlightSource`: `&[u8]`, `&str` or
+`&Vec<u8>` for UTF-8 text, `Encoded(source, Encoding::Utf16Le)` for UTF-16, or your
+own implementation for text stored in a rope or another chunked buffer.
+
+If you already have a syntax tree for the source in the configuration's language, pass
+it instead of `None` so the source isn't parsed again. Injected languages are still
+parsed on every call.

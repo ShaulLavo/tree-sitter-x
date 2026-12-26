@@ -53,6 +53,9 @@ ifeq ($(shell printf 'typedef int ts_probe;\n' | $(CC) $(CFLAGS) -Werror -fno-se
 	override CFLAGS += -fno-semantic-interposition
 endif
 endif
+ifneq ($(findstring linux,$(MACHINE)),)
+	LINKSHARED += -Wl,-z,relro,-z,now
+endif
 ifneq ($(filter $(shell uname),FreeBSD NetBSD DragonFly),)
 	PCLIBDIR := $(PREFIX)/libdata/pkgconfig
 endif

@@ -7,6 +7,7 @@ mod clippy;
 mod fetch;
 mod generate;
 mod test;
+#[cfg(json_schema)]
 mod test_schema;
 mod upgrade_wasmtime;
 
@@ -219,7 +220,10 @@ fn run() -> Result<()> {
         Commands::GenerateFixtures(generate_fixtures_options) => {
             generate::run_fixtures(&generate_fixtures_options)?;
         }
+        #[cfg(json_schema)]
         Commands::GenerateTestSchema => test_schema::run_test_schema()?,
+        #[cfg(not(json_schema))]
+        Commands::GenerateTestSchema => anyhow::bail!("Rerun with RUSTFLAGS=\"--cfg json_schema\""),
         Commands::GenerateWasmExports => generate::run_wasm_exports()?,
         Commands::Test(test_options) => test::run(&test_options)?,
         Commands::TestWasm => test::run_wasm()?,

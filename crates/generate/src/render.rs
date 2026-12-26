@@ -917,6 +917,10 @@ impl Generator {
             }
         }
 
+        // A null character in the map also matches the end of input, which grammars that use `'\0'`
+        // for it rely on (see `Diagnostic::NullCharacter`).
+        // TODO: During the 0.29 release cycle, keep it out of the map, so it goes through an `!eof`
+        // check like everywhere else.
         if leading_simple_transition_range_count >= 8 {
             add_line!(self, "ADVANCE_MAP(");
             indent!(self);
@@ -1046,11 +1050,26 @@ impl Generator {
                 // corresponds to a negated character class in a regex, so it will be more
                 // concise and readable to express it in terms of negated ranges.
                 let is_included = !asserted_chars.contains(char::MAX);
-                if !is_included {
-                    asserted_chars = asserted_chars.negate().add_char('\0');
+                if is_included {
+                    self.add_character_range_conditions(&asserted_chars, true, &line_break);
+                } else {
+                    // A null character in the set matches a null byte, but not the end of input,
+                    // where the lookahead is also 0. Without one, the negation excludes both.
+                    let check_eof = asserted_chars.contains('\0');
+                    let excluded = asserted_chars.negate();
+                    if excluded.is_empty() {
+                        // Every character, so only the end of input is ruled out.
+                        add!(self, "!eof");
+                    } else {
+                        if check_eof {
+                            add!(self, "(!eof && ");
+                        }
+                        self.add_character_range_conditions(&excluded, false, &line_break);
+                        if check_eof {
+                            add!(self, ")");
+                        }
+                    }
                 }
-
-                self.add_character_range_conditions(&asserted_chars, is_included, &line_break);
             }
 
             if has_negative_condition {
@@ -1193,11 +1212,12 @@ impl Generator {
         for (i, state) in self.parse_table.states.iter().enumerate() {
             add_whitespace!(self);
             add!(self, "[{i}] = {{");
+            let ends_extra = state.is_end_of_non_terminal_extra(&self.parse_table.symbol_lists);
             if let Some(table) = packed {
                 let reserved = self.reserved_word_set_ids_by_parse_state[i];
-                table.mode(state, reserved);
+                table.mode(state, reserved, ends_extra);
             }
-            if state.is_end_of_non_terminal_extra() {
+            if ends_extra {
                 add!(self, "(TSStateId)(-1),");
             } else {
                 add!(self, ".lex_state = {}", state.lex_state_id);
@@ -1317,7 +1337,7 @@ impl Generator {
         let mut used = FxHashSet::default();
         used.insert(ActionListId::new(0, false));
         for state in &self.parse_table.states {
-            used.extend(state.terminal_entries.values().copied());
+            used.extend(state.terminal_entries.ids().iter().copied());
         }
         let mut ids = used.into_iter().collect::<Vec<_>>();
         let pool = &self.parse_table.action_lists;
@@ -1356,7 +1376,6 @@ impl Generator {
         indent!(self);
 
         let mut terminal_entries = Vec::new();
-        let mut nonterminal_entries = Vec::new();
 
         for (i, state) in self
             .parse_table
@@ -1368,16 +1387,12 @@ impl Generator {
             add_line!(self, "[STATE({i})] = {{");
             indent!(self);
 
-            // Ensure the entries are in a deterministic order, since they are
-            // internally represented as a hash map.
+            // Emit terminals in generated symbol order.
             terminal_entries.clear();
-            nonterminal_entries.clear();
-            terminal_entries.extend(state.terminal_entries.iter());
-            nonterminal_entries.extend(state.nonterminal_entries.iter());
+            terminal_entries.extend(state.terminal_entries.iter(&self.parse_table.symbol_lists));
             terminal_entries.sort_unstable_by_key(|e| self.symbol_order.get(e.0));
-            nonterminal_entries.sort_unstable_by_key(|k| k.0);
 
-            for (symbol, action) in &nonterminal_entries {
+            for (symbol, action) in state.nonterminal_entries.iter() {
                 add_line!(
                     self,
                     "[{}] = STATE({}),",
@@ -1446,7 +1461,7 @@ impl Generator {
             // In a given parse state, many lookahead symbols have the same actions.
             // So in the "small state" representation, group symbols by their action
             // in order to avoid repeating the action.
-            for (&symbol, entry) in state.terminal_entries.iter() {
+            for (&symbol, entry) in state.terminal_entries.iter(&self.parse_table.symbol_lists) {
                 let entry_id = offsets[entry];
                 symbols_by_value
                     .entry((entry_id, SymbolType::Terminal))

@@ -127,7 +127,7 @@ fn base_row(rows: &VecDeque<Vec<u16>>, row: &[u16], empty: &[u16]) -> usize {
 fn dense_row(g: &Generator, i: usize, ids: &FxHashMap<ActionListId, u32>) -> Vec<u16> {
     let state = &g.parse_table.states[i];
     let mut row = vec![0; g.parse_table.symbols.len()];
-    for (&symbol, action) in state.terminal_entries.iter() {
+    for (&symbol, action) in state.terminal_entries.iter(&g.parse_table.symbol_lists) {
         row[symbol_id(g, symbol)] = ids[action] as u16;
     }
     for (&symbol, goto) in state.nonterminal_entries.iter() {
@@ -144,8 +144,8 @@ impl Packed {
         self.primary.push(state - first);
     }
 
-    pub(super) fn mode(&mut self, state: &ParseState, reserved: usize) {
-        let mode = if state.is_end_of_non_terminal_extra() {
+    pub(super) fn mode(&mut self, state: &ParseState, reserved: usize, ends_extra: bool) {
+        let mode = if ends_extra {
             (u32::from(u16::MAX), 0, 0)
         } else {
             (state.lex_state_id, state.external_lex_state_id, reserved)

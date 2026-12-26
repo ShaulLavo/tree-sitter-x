@@ -284,18 +284,10 @@ typedef struct {
 typedef Array(AnalysisState *) AnalysisStateSet;
 
 typedef struct {
-  AnalysisState **slots;
-  uint32_t capacity;
-  uint32_t count;
-} AnalysisStateHashSet;
-
-typedef struct {
   AnalysisStateSet states;
   AnalysisStateSet next_states;
   AnalysisStateSet deeper_states;
   AnalysisStateSet state_pool;
-  AnalysisStateHashSet next_states_set;
-  AnalysisStateHashSet deeper_states_set;
   Array(uint16_t) final_step_indices;
   Array(TSSymbol) finished_parent_symbols;
   bool did_abort;
@@ -1327,70 +1319,19 @@ static inline void analysis_state_set__delete(AnalysisStateSet *self) {
  * QueryAnalyzer
  ****************/
 
-static inline uint32_t analysis_state__hash(const AnalysisState *self) {
-  uint32_t h = ((uint32_t)self->depth << 16) ^ self->step_index;
-  for (uint32_t i = 0; i < self->depth; i++) {
-    AnalysisStateEntry e = self->stack[i];
-    uint32_t w1 = ((uint32_t)e.parse_state << 16) | e.parent_symbol;
-    uint32_t w2 = ((uint32_t)e.child_index << 16) | e.field_id;
-    h = (h ^ w1) * 2654435761u;
-    h = (h ^ w2) * 2246822519u;
-  }
-  return h ^ (h >> 16);
-}
-
-static inline void analysis_state_hash_set__clear(AnalysisStateHashSet *self) {
-  if (self->count > 0 && self->slots) {
-    memset(self->slots, 0, self->capacity * sizeof(AnalysisState *));
-    self->count = 0;
-  }
-}
-
-static inline void analysis_state_hash_set__delete(AnalysisStateHashSet *self) {
-  ts_free(self->slots);
-  self->slots = NULL;
-  self->capacity = 0;
-  self->count = 0;
-}
-
-static void analysis_state_hash_set__grow(AnalysisStateHashSet *self) {
-  uint32_t new_cap = self->capacity ? self->capacity * 2 : 64;
-  AnalysisState **new_slots = ts_calloc(new_cap, sizeof(AnalysisState *));
-  uint32_t mask = new_cap - 1;
-  for (uint32_t i = 0; i < self->capacity; i++) {
-    AnalysisState *item = self->slots[i];
-    if (!item) continue;
-    uint32_t slot = analysis_state__hash(item) & mask;
-    while (new_slots[slot]) slot = (slot + 1) & mask;
-    new_slots[slot] = item;
-  }
-  ts_free(self->slots);
-  self->slots = new_slots;
-  self->capacity = new_cap;
-}
-
-// Keep the vacant slot from the duplicate check so insertion does not
-// repeat the hash and probe sequence.
-static inline void analysis_state_set__insert_sorted_hashed(
+// Match upstream's ordered lookup. Across different stack depths the
+// comparator is asymmetric, so a global hash lookup can discard paths that
+// the ordered search retains and incorrectly mark an alternative definite.
+static inline void analysis_state_set__insert_sorted(
   AnalysisStateSet *self,
-  AnalysisStateHashSet *hash_set,
   AnalysisStateSet *pool,
   AnalysisState *item
 ) {
-  if (hash_set->count * 2 >= hash_set->capacity) analysis_state_hash_set__grow(hash_set);
-  uint32_t mask = hash_set->capacity - 1;
-  uint32_t slot = analysis_state__hash(item) & mask;
-  while (hash_set->slots[slot]) {
-    if (!analysis_state__compare(&hash_set->slots[slot], &item)) return;
-    slot = (slot + 1) & mask;
-  }
   uint32_t index, exists;
   array_search_sorted_with(self, analysis_state__compare, &item, &index, &exists);
   if (exists) return;
   AnalysisState *copy = analysis_state_pool__clone_or_reuse(pool, item);
   array_insert(self, index, copy);
-  hash_set->slots[slot] = copy;
-  hash_set->count++;
 }
 
 static inline QueryAnalysis query_analysis__new(void) {
@@ -1399,8 +1340,6 @@ static inline QueryAnalysis query_analysis__new(void) {
     .next_states = array_new(),
     .deeper_states = array_new(),
     .state_pool = array_new(),
-    .next_states_set = {0},
-    .deeper_states_set = {0},
     .final_step_indices = array_new(),
     .finished_parent_symbols = array_new(),
     .did_abort = false,
@@ -1412,8 +1351,6 @@ static inline void query_analysis__delete(QueryAnalysis *self) {
   analysis_state_set__delete(&self->next_states);
   analysis_state_set__delete(&self->deeper_states);
   analysis_state_set__delete(&self->state_pool);
-  analysis_state_hash_set__delete(&self->next_states_set);
-  analysis_state_hash_set__delete(&self->deeper_states_set);
   array_delete(&self->final_step_indices);
   array_delete(&self->finished_parent_symbols);
 }
@@ -1775,9 +1712,8 @@ static inline bool ts_query__descend_hidden_analysis_child(
   };
 
   if (analysis_state__recursion_depth(next_state) > recursion_depth_limit) {
-    analysis_state_set__insert_sorted_hashed(
+    analysis_state_set__insert_sorted(
       &analysis->deeper_states,
-      &analysis->deeper_states_set,
       &analysis->state_pool,
       next_state
     );
@@ -1799,9 +1735,8 @@ static inline void ts_query__record_analysis_step(
   } else if (next_state->depth == 0) {
     array_insert_sorted_by(&analysis->final_step_indices, , next_state->step_index);
   } else {
-    analysis_state_set__insert_sorted_hashed(
+    analysis_state_set__insert_sorted(
       &analysis->next_states,
-      &analysis->next_states_set,
       &analysis->state_pool,
       next_state
     );
@@ -2110,7 +2045,6 @@ static void ts_query__perform_analysis(
         AnalysisStateSet _states = analysis->states;
         analysis->states = analysis->deeper_states;
         analysis->deeper_states = _states;
-        analysis_state_hash_set__clear(&analysis->deeper_states_set);
         continue;
       }
 
@@ -2118,7 +2052,6 @@ static void ts_query__perform_analysis(
     }
 
     analysis_state_set__clear(&analysis->next_states, &analysis->state_pool);
-    analysis_state_hash_set__clear(&analysis->next_states_set);
     for (uint32_t j = 0; j < analysis->states.size; j++) {
       AnalysisState * const state = *array_get(&analysis->states, j);
 
@@ -2133,9 +2066,8 @@ static void ts_query__perform_analysis(
           array_back(&analysis->next_states)
         );
         if (comparison == 0) {
-          analysis_state_set__insert_sorted_hashed(
+          analysis_state_set__insert_sorted(
             &analysis->next_states,
-            &analysis->next_states_set,
             &analysis->state_pool,
             state
           );
@@ -2532,7 +2464,6 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
     AnalysisSubgraph *subgraph = array_get(&subgraphs, subgraph_index);
     analysis_state_set__clear(&analysis.states, &analysis.state_pool);
     analysis_state_set__clear(&analysis.deeper_states, &analysis.state_pool);
-    analysis_state_hash_set__clear(&analysis.deeper_states_set);
     for (uint32_t j = 0; j < subgraph->start_states.size; j++) {
       TSStateId parse_state = *array_get(&subgraph->start_states, j);
       analysis_state_set__push(&analysis.states, &analysis.state_pool, &((AnalysisState) {
@@ -2710,7 +2641,6 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
 
     analysis_state_set__clear(&analysis.states, &analysis.state_pool);
     analysis_state_set__clear(&analysis.deeper_states, &analysis.state_pool);
-    analysis_state_hash_set__clear(&analysis.deeper_states_set);
     for (uint32_t j = 0; j < subgraphs.size; j++) {
       AnalysisSubgraph *subgraph = array_get(&subgraphs, j);
       TSSymbolMetadata metadata = ts_language_symbol_metadata(self->language, subgraph->symbol);
