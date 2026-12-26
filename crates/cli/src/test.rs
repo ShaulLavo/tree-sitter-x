@@ -1782,15 +1782,18 @@ abc
     fn test_parse_test_content_with_equals_in_source_code() {
         // A literal `===` inside a test body must not be mistaken for an
         // opening header
+        assert_equals_in_source("a\n===\nb");
+    }
+
+    fn assert_equals_in_source(input: &str) {
         let entry = parse_test_content(
             "the-filename".to_string(),
-            r"
+            format!(
+                r"
 ==========
 First
 ==========
-a
-===
-b
+{input}
 ---
 (a)
 
@@ -1801,6 +1804,7 @@ c
 ---
 (c)
         "
+            )
             .trim(),
             None,
         )
@@ -1813,7 +1817,7 @@ c
                 children: vec![
                     TestEntry::Example {
                         name: "First".to_string(),
-                        input: b"a\n===\nb".to_vec(),
+                        input: input.as_bytes().to_vec(),
                         output: "(a)".to_string(),
                         header_delim_len: 10,
                         divider_delim_len: 3,
@@ -2321,59 +2325,7 @@ Subsequent test containing equals
     #[test]
     fn test_parse_test_content_with_suffixed_equals_in_source_code() {
         // A suffixed `===` line inside a test body must not set the file's suffix
-        let entry = parse_test_content(
-            "the-filename".to_string(),
-            r"
-==========
-First
-==========
-a
-=== b
----
-(a)
-
-==========
-Second
-==========
-c
----
-(c)
-        "
-            .trim(),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(
-            entry,
-            TestEntry::Group {
-                name: "the-filename".to_string(),
-                children: vec![
-                    TestEntry::Example {
-                        name: "First".to_string(),
-                        input: b"a\n=== b".to_vec(),
-                        output: "(a)".to_string(),
-                        header_delim_len: 10,
-                        divider_delim_len: 3,
-                        has_fields: false,
-                        attributes_str: String::new(),
-                        attributes: TestAttributes::default(),
-                    },
-                    TestEntry::Example {
-                        name: "Second".to_string(),
-                        input: b"c".to_vec(),
-                        output: "(c)".to_string(),
-                        header_delim_len: 10,
-                        divider_delim_len: 3,
-                        has_fields: false,
-                        attributes_str: String::new(),
-                        attributes: TestAttributes::default(),
-                    },
-                ],
-                file_path: None,
-                suffix: None,
-            }
-        );
+        assert_equals_in_source("a\n=== b");
     }
 
     #[test]
@@ -2698,6 +2650,15 @@ Test with cst marker
         }
     }
 
+    fn run_test_json(parser: &mut Parser, opts: &TestOptions, entry: TestEntry) -> String {
+        let mut summary = TestSummary::new(TestStats::All, false, false);
+        TestRunner::new(parser, opts, &mut summary)
+            .run(entry)
+            .expect("Failed to run tests");
+        summary.clear_parse_rates();
+        serde_json::to_string(&summary).unwrap()
+    }
+
     #[test]
     fn run_tests_single_passing() {
         let (mut parser, language) = c_parser_and_language();
@@ -2719,14 +2680,7 @@ Test with cst marker
             }],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false);
-        TestRunner::new(&mut parser, &opts, &mut test_summary)
-            .run(test_entry)
-            .expect("Failed to run tests");
-
-        test_summary.clear_parse_rates();
-
-        let json_results = serde_json::to_string(&test_summary).unwrap();
+        let json_results = run_test_json(&mut parser, &opts, test_entry);
 
         assert_eq!(
             json_results,
@@ -2839,16 +2793,7 @@ Test with cst marker
             ],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false);
-        TestRunner::new(&mut parser, &opts, &mut test_summary)
-            .run(test_entry)
-            .expect("Failed to run tests");
-
-        // parse rates will always be different, so we need to clear out these
-        // fields to reliably assert equality below
-        test_summary.clear_parse_rates();
-
-        let json_results = serde_json::to_string(&test_summary).unwrap();
+        let json_results = run_test_json(&mut parser, &opts, test_entry);
 
         assert_eq!(
             json_results,
@@ -2961,14 +2906,7 @@ Test with cst marker
             ],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false);
-        TestRunner::new(&mut parser, &opts, &mut test_summary)
-            .run(test_entry)
-            .expect("Failed to run tests");
-
-        test_summary.clear_parse_rates();
-
-        let json_results = serde_json::to_string(&test_summary).unwrap();
+        let json_results = run_test_json(&mut parser, &opts, test_entry);
 
         assert_eq!(
             json_results,
@@ -3104,14 +3042,7 @@ Test with cst marker
             ],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false);
-        TestRunner::new(&mut parser, &opts, &mut test_summary)
-            .run(test_entry)
-            .expect("Failed to run tests");
-
-        test_summary.clear_parse_rates();
-
-        let json_results = serde_json::to_string(&test_summary).unwrap();
+        let json_results = run_test_json(&mut parser, &opts, test_entry);
 
         assert_eq!(
             json_results,
@@ -3242,14 +3173,7 @@ a
             ],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false);
-        TestRunner::new(&mut parser, &opts, &mut test_summary)
-            .run(test_entry)
-            .expect("Failed to run tests");
-
-        test_summary.clear_parse_rates();
-
-        let json_results = serde_json::to_string(&test_summary).unwrap();
+        let json_results = run_test_json(&mut parser, &opts, test_entry);
 
         assert_eq!(
             json_results,
@@ -3334,14 +3258,7 @@ a
             ],
         };
 
-        let mut test_summary = TestSummary::new(TestStats::All, false, false);
-        TestRunner::new(&mut parser, &opts, &mut test_summary)
-            .run(test_entry)
-            .expect("Failed to run tests");
-
-        test_summary.clear_parse_rates();
-
-        let json_results = serde_json::to_string(&test_summary).unwrap();
+        let json_results = run_test_json(&mut parser, &opts, test_entry);
 
         assert_eq!(
             json_results,

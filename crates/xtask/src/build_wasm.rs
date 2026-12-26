@@ -54,16 +54,6 @@ const WASI_LIBC_FILES: &[&str] = &[
     "string/wcslen.c",
 ];
 
-const ARCH_OS: Result<&str, LoaderError> = cfg_select! {
-    all(target_os = "macos", target_arch = "aarch64") => Ok("arm64-macos"),
-    all(target_os = "macos", target_arch = "x86_64") => Ok("x86_64-macos"),
-    all(target_os = "windows", target_arch = "aarch64") => Ok("arm64-windows"),
-    all(target_os = "windows", target_arch = "x86_64") => Ok("x86_64-windows"),
-    all(target_os = "linux", target_arch = "aarch64") => Ok("arm64-linux"),
-    all(target_os = "linux", target_arch = "x86_64") => Ok("x86_64-linux"),
-    _ => Err(LoaderError::WasiSDKPlatform),
-};
-
 /// Builds `lib/binding_web/lib/web-tree-sitter.wasm` with the WASI SDK: the runtime, the binding
 /// glue and the libc grammars and extensions may import. `src/wasi-module.ts` instantiates it and
 /// links language modules into its memory and function table; there is no Emscripten runtime.
@@ -464,7 +454,7 @@ pub fn ensure_wasi_sdk_exists() -> Result<PathBuf> {
         return Ok(path);
     }
 
-    let arch_os = ARCH_OS?;
+    let arch_os = tree_sitter_loader::WASM_TOOL_PLATFORM?;
     let sdk_filename = format!("wasi-sdk-{WASI_SDK_VERSION}-{arch_os}.tar.gz");
     let wasi_sdk_major_version = WASI_SDK_VERSION
         .trim_end_matches(char::is_numeric) // trim minor version...
@@ -513,7 +503,7 @@ pub fn ensure_binaryen_exists() -> Result<PathBuf> {
         return Ok(path);
     }
 
-    let arch_os = ARCH_OS?.replace("arm64-linux", "aarch64-linux");
+    let arch_os = tree_sitter_loader::WASM_TOOL_PLATFORM?.replace("arm64-linux", "aarch64-linux");
     let binaryen_filename = format!("binaryen-version_{BINARYEN_VERSION}-{arch_os}.tar.gz");
     let binaryen_url = format!(
         "https://github.com/WebAssembly/binaryen/releases/download/version_{BINARYEN_VERSION}/{binaryen_filename}"

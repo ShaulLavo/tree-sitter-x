@@ -277,12 +277,15 @@ pub unsafe extern "C" fn ts_highlighter_highlight(
     cancellation_flag: *const AtomicUsize,
 ) -> ErrorCode {
     unsafe {
-        let this = unwrap_ptr(this);
-        let output = unwrap_mut_ptr(output);
-        let scope_name = unwrap(CStr::from_ptr(scope_name).to_str());
-        let source_code = slice::from_raw_parts(source_code.cast::<u8>(), source_code_len as usize);
-        let cancellation_flag = cancellation_flag.as_ref();
-        this.highlight(source_code, None, scope_name, output, cancellation_flag)
+        highlight_encoded(
+            this,
+            scope_name,
+            source_code,
+            source_code_len,
+            output,
+            cancellation_flag,
+            None,
+        )
     }
 }
 
@@ -306,17 +309,14 @@ pub unsafe extern "C" fn ts_highlighter_highlight_utf16_le(
     cancellation_flag: *const AtomicUsize,
 ) -> ErrorCode {
     unsafe {
-        let this = unwrap_ptr(this);
-        let output = unwrap_mut_ptr(output);
-        let scope_name = unwrap(CStr::from_ptr(scope_name).to_str());
-        let source_code = slice::from_raw_parts(source_code.cast::<u8>(), source_code_len as usize);
-        let cancellation_flag = cancellation_flag.as_ref();
-        this.highlight(
-            source_code,
-            Some(Encoding::Utf16Le),
+        highlight_encoded(
+            this,
             scope_name,
+            source_code,
+            source_code_len,
             output,
             cancellation_flag,
+            Some(Encoding::Utf16Le),
         )
     }
 }
@@ -341,18 +341,34 @@ pub unsafe extern "C" fn ts_highlighter_highlight_utf16_be(
     cancellation_flag: *const AtomicUsize,
 ) -> ErrorCode {
     unsafe {
+        highlight_encoded(
+            this,
+            scope_name,
+            source_code,
+            source_code_len,
+            output,
+            cancellation_flag,
+            Some(Encoding::Utf16Be),
+        )
+    }
+}
+
+unsafe fn highlight_encoded(
+    this: *const TSHighlighter,
+    scope_name: *const c_char,
+    source_code: *const c_char,
+    source_code_len: u32,
+    output: *mut TSHighlightBuffer,
+    cancellation_flag: *const AtomicUsize,
+    encoding: Option<Encoding>,
+) -> ErrorCode {
+    unsafe {
         let this = unwrap_ptr(this);
         let output = unwrap_mut_ptr(output);
         let scope_name = unwrap(CStr::from_ptr(scope_name).to_str());
         let source_code = slice::from_raw_parts(source_code.cast::<u8>(), source_code_len as usize);
         let cancellation_flag = cancellation_flag.as_ref();
-        this.highlight(
-            source_code,
-            Some(Encoding::Utf16Be),
-            scope_name,
-            output,
-            cancellation_flag,
-        )
+        this.highlight(source_code, encoding, scope_name, output, cancellation_flag)
     }
 }
 

@@ -1024,6 +1024,35 @@ mod tests {
         }
     }
 
+    fn shared_token_variables(grammar: InputGrammar) -> Vec<(String, VariableType, i32, usize)> {
+        let prepared = prepare_grammar(grammar, &mut Vec::new()).unwrap();
+
+        let syntax_variables = prepared
+            .syntax_grammar
+            .variables
+            .iter()
+            .map(|variable| (prepared.str_pool.resolve(variable.name), variable.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            syntax_variables,
+            [("program", VariableType::Named), ("x", VariableType::Named),]
+        );
+
+        prepared
+            .lexical_grammar
+            .variables
+            .iter()
+            .map(|variable| {
+                (
+                    prepared.str_pool.resolve(variable.name).to_owned(),
+                    variable.kind,
+                    variable.implicit_precedence,
+                    variable.start_state.index(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn test_token_body_shared_with_syntax() {
         let grammar = build_grammar(|p| {
@@ -1053,38 +1082,13 @@ mod tests {
             ]
         });
 
-        let prepared = prepare_grammar(grammar, &mut Vec::new()).unwrap();
-
-        let syntax_variables = prepared
-            .syntax_grammar
-            .variables
-            .iter()
-            .map(|variable| (prepared.str_pool.resolve(variable.name), variable.kind))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            syntax_variables,
-            [("program", VariableType::Named), ("x", VariableType::Named),]
-        );
-
-        let lexical_variables = prepared
-            .lexical_grammar
-            .variables
-            .iter()
-            .map(|variable| {
-                (
-                    prepared.str_pool.resolve(variable.name),
-                    variable.kind,
-                    variable.implicit_precedence,
-                    variable.start_state.index(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let lexical_variables = shared_token_variables(grammar);
         assert_eq!(
             lexical_variables,
             [
-                ("t", VariableType::Named, 0, 2),
-                ("a", VariableType::Anonymous, 2, 4),
-                ("b", VariableType::Anonymous, 2, 6),
+                ("t".to_string(), VariableType::Named, 0, 2),
+                ("a".to_string(), VariableType::Anonymous, 2, 4),
+                ("b".to_string(), VariableType::Anonymous, 2, 6),
             ]
         );
     }
@@ -1118,38 +1122,13 @@ mod tests {
             ]
         });
 
-        let prepared = prepare_grammar(grammar, &mut Vec::new()).unwrap();
-
-        let syntax_variables = prepared
-            .syntax_grammar
-            .variables
-            .iter()
-            .map(|variable| (prepared.str_pool.resolve(variable.name), variable.kind))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            syntax_variables,
-            [("program", VariableType::Named), ("x", VariableType::Named),]
-        );
-
-        let lexical_variables = prepared
-            .lexical_grammar
-            .variables
-            .iter()
-            .map(|variable| {
-                (
-                    prepared.str_pool.resolve(variable.name),
-                    variable.kind,
-                    variable.implicit_precedence,
-                    variable.start_state.index(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let lexical_variables = shared_token_variables(grammar);
         assert_eq!(
             lexical_variables,
             [
-                ("a", VariableType::Anonymous, 2, 1),
-                ("b", VariableType::Anonymous, 2, 3),
-                ("t", VariableType::Named, 0, 6),
+                ("a".to_string(), VariableType::Anonymous, 2, 1),
+                ("b".to_string(), VariableType::Anonymous, 2, 3),
+                ("t".to_string(), VariableType::Named, 0, 6),
             ]
         );
     }

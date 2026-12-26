@@ -45,7 +45,9 @@ static WASM_TOOL_LOCK: Mutex<()> = Mutex::new(());
 const WASI_SDK_VERSION: &str = include_str!("../wasi-sdk-version").trim_ascii();
 const BINARYEN_VERSION: &str = include_str!("../binaryen-version").trim_ascii();
 
-const ARCH_OS: Result<&str, LoaderError> = cfg_select! {
+/// Target suffix shared with xtask for WASI SDK and Binaryen downloads.
+#[doc(hidden)]
+pub const WASM_TOOL_PLATFORM: Result<&str, LoaderError> = cfg_select! {
     all(target_os = "macos", target_arch = "aarch64") => Ok("arm64-macos"),
     all(target_os = "macos", target_arch = "x86_64") => Ok("x86_64-macos"),
     all(target_os = "windows", target_arch = "aarch64") => Ok("arm64-windows"),
@@ -1539,7 +1541,7 @@ impl Loader {
             return Ok(path);
         }
 
-        let arch_os = ARCH_OS?;
+        let arch_os = WASM_TOOL_PLATFORM?;
         let sdk_filename = format!("wasi-sdk-{WASI_SDK_VERSION}-{arch_os}.tar.gz");
         let wasi_sdk_major_version = WASI_SDK_VERSION
             .trim_end_matches(char::is_numeric) // trim minor version...
@@ -1582,7 +1584,7 @@ impl Loader {
             return Ok(path);
         }
 
-        let arch_os = ARCH_OS?.replace("arm64-linux", "aarch64-linux");
+        let arch_os = WASM_TOOL_PLATFORM?.replace("arm64-linux", "aarch64-linux");
         let binaryen_filename = format!("binaryen-version_{BINARYEN_VERSION}-{arch_os}.tar.gz");
         let binaryen_url = format!(
             "https://github.com/WebAssembly/binaryen/releases/download/version_{BINARYEN_VERSION}/{binaryen_filename}"
