@@ -174,6 +174,7 @@ pub fn build_tables(
     );
     populate_external_lex_states(&mut parse_table, syntax_grammar);
     mark_fragile_tokens(&mut parse_table, &token_conflict_map);
+    parse_table.group_sparse_states();
     parse_table
         .action_lists
         .canonicalize(&mut parse_table.states);

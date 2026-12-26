@@ -56,6 +56,20 @@ fn assert_language_eq(wasm: &Language, native: &Language) {
         }
     }
 
+    // The native grammar uses static tables. The Wasm grammar expands its
+    // rows when loaded, including aliases, duplicate rows and goto targets.
+    for state in 0..native.parse_state_count() {
+        let state = state as u16;
+        let transitions = |language: &Language| {
+            language
+                .lookahead_iterator(state)
+                .unwrap()
+                .map(|symbol| (symbol, language.next_state(state, symbol)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(transitions(wasm), transitions(native), "state {state}");
+    }
+
     for field in 0..=native.field_count() {
         let field = field as u16;
         let name = native.field_name_for_id(field);

@@ -1,5 +1,6 @@
+mod wasm;
+
 use std::{
-    cmp,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
     mem::swap,
@@ -21,9 +22,8 @@ use super::{
         AdvanceAction, FieldLocation, GotoAction, LexState, LexTable, ParseAction, ParseTable,
     },
 };
-use crate::tables::{ActionListId, ActionListPool};
+use crate::tables::ActionListId;
 
-const SMALL_STATE_THRESHOLD: usize = 96;
 /// The two highest symbol IDs are reserved for `ERROR` and `_ERROR`.
 const MAX_SYMBOL_COUNT: usize = u16::MAX as usize - 1;
 pub const ABI_VERSION_MIN: usize = 14;
@@ -145,7 +145,6 @@ impl Generator {
         }
 
         self.add_non_terminal_alias_map();
-        self.add_primary_state_id_list();
 
         if self.abi_version >= ABI_VERSION_WITH_RESERVED_WORDS && !self.supertype_map.is_empty() {
             self.add_supertype_map();
@@ -172,8 +171,6 @@ impl Generator {
             self.add_character_set(ix);
         }
         self.buffer.push_str(&lex_functions);
-
-        self.add_lex_modes();
 
         if self.abi_version >= ABI_VERSION_WITH_RESERVED_WORDS && self.reserved_word_sets.len() > 1
         {
@@ -343,16 +340,7 @@ impl Generator {
 
         // Determine which states should use the "small state" representation, and which should
         // use the normal array representation.
-        let threshold = cmp::min(SMALL_STATE_THRESHOLD, self.parse_table.symbols.len() / 2);
-        self.large_state_count = self
-            .parse_table
-            .states
-            .iter()
-            .enumerate()
-            .take_while(|(i, s)| {
-                *i <= 1 || s.terminal_entries.len() + s.nonterminal_entries.len() > threshold
-            })
-            .count();
+        self.large_state_count = self.parse_table.large_state_count();
 
         Ok(())
     }
@@ -683,7 +671,7 @@ impl Generator {
     /// The "primary state" for a given state is the first encountered state that behaves
     /// identically with respect to query analysis. We derive this by keeping track of the `core_id`
     /// for each state and treating the first state with a given `core_id` as primary.
-    fn add_primary_state_id_list(&mut self) {
+    fn add_primary_state_id_list(&mut self, packed: &mut Option<wasm::Packed>) {
         add_line!(
             self,
             "static const TSStateId ts_primary_state_ids[STATE_COUNT] = {{"
@@ -694,6 +682,9 @@ impl Generator {
             let primary_state = first_state_for_each_core_id
                 .entry(state.core_id)
                 .or_insert(idx);
+            if let Some(table) = packed {
+                table.primary(idx, *primary_state);
+            }
             add_line!(self, "[{idx}] = {primary_state},");
         }
         dedent!(self);
@@ -1188,7 +1179,7 @@ impl Generator {
         }
     }
 
-    fn add_lex_modes(&mut self) {
+    fn add_lex_modes(&mut self, packed: &mut Option<wasm::Packed>) {
         add_line!(
             self,
             "static const {} ts_lex_modes[STATE_COUNT] = {{",
@@ -1202,6 +1193,10 @@ impl Generator {
         for (i, state) in self.parse_table.states.iter().enumerate() {
             add_whitespace!(self);
             add!(self, "[{i}] = {{");
+            if let Some(table) = packed {
+                let reserved = self.reserved_word_set_ids_by_parse_state[i];
+                table.mode(state, reserved);
+            }
             if state.is_end_of_non_terminal_extra() {
                 add!(self, "(TSStateId)(-1),");
             } else {
@@ -1315,18 +1310,44 @@ impl Generator {
         add_line!(self, "");
     }
 
-    fn add_parse_table(&mut self) -> RenderResult<()> {
-        let mut parse_table_entries = FxHashMap::default();
-        let mut next_parse_action_list_index = 0u32;
+    // Sorted action lists keep shifts in destination order, so the targets
+    // in the Wasm encoding usually differ by zero or one. The empty action
+    // stays at offset zero, the default for any missing terminal.
+    fn parse_action_lists(&self) -> RenderResult<Vec<(u32, ActionListId)>> {
+        let mut used = FxHashSet::default();
+        used.insert(ActionListId::new(0, false));
+        for state in &self.parse_table.states {
+            used.extend(state.terminal_entries.values().copied());
+        }
+        let mut ids = used.into_iter().collect::<Vec<_>>();
+        let pool = &self.parse_table.action_lists;
+        ids.sort_unstable_by_key(|&id| (pool.get(id), id.reusable()));
+        let mut offset = 0;
+        let mut lists = Vec::with_capacity(ids.len());
+        for id in ids {
+            lists.push((offset, id));
+            offset += 1 + pool.get(id).len() as u32;
+        }
+        if offset >= u32::from(u16::MAX) {
+            return Err(RenderError::ParseTable(offset as usize));
+        }
+        Ok(lists)
+    }
 
-        // Parse action lists zero is for the default value, when a symbol is not valid.
-        // `canonicalize` guarantees pool index 0 is the empty list.
-        Self::get_parse_action_list_id(
-            ActionListId::new(0, false),
-            &self.parse_table.action_lists,
-            &mut parse_table_entries,
-            &mut next_parse_action_list_index,
-        );
+    fn add_parse_table(&mut self) -> RenderResult<()> {
+        // Small grammars cost less as plain initializers. Native and threaded
+        // builds always retain immutable, statically initialized tables.
+        let mut packed = (self.parse_table.states.len() >= 128).then(wasm::Packed::default);
+        if packed.is_some() {
+            add_line!(self, "#if !defined(__wasm__) || defined(__wasm_atomics__)");
+        }
+        self.add_primary_state_id_list(&mut packed);
+        self.add_lex_modes(&mut packed);
+        let lists = self.parse_action_lists()?;
+        let offsets = lists
+            .iter()
+            .map(|&(offset, id)| (id, offset))
+            .collect::<FxHashMap<_, _>>();
 
         add_line!(
             self,
@@ -1369,12 +1390,7 @@ impl Generator {
             }
 
             for (symbol, id) in &terminal_entries {
-                let entry_id = Self::get_parse_action_list_id(
-                    **id,
-                    &self.parse_table.action_lists,
-                    &mut parse_table_entries,
-                    &mut next_parse_action_list_index,
-                );
+                let entry_id = offsets[id];
                 add_line!(self, "[{}] = ACTIONS({entry_id}),", self.symbol_ids[symbol]);
             }
 
@@ -1386,27 +1402,24 @@ impl Generator {
         add_line!(self, "}};");
         add_line!(self, "");
 
-        self.add_small_parse_table(&mut parse_table_entries, &mut next_parse_action_list_index);
-        if next_parse_action_list_index >= u32::from(u16::MAX) {
-            Err(RenderError::ParseTable(
-                next_parse_action_list_index as usize,
-            ))?;
+        self.add_small_parse_table(&offsets, &mut packed);
+        if let Some(table) = &mut packed {
+            table.dense(self, &offsets);
         }
-
-        let mut parse_table_entries = parse_table_entries
-            .into_iter()
-            .map(|(id, i)| (i, id))
-            .collect::<Vec<_>>();
-        parse_table_entries.sort_by_key(|(index, _)| *index);
-        self.add_parse_action_list(parse_table_entries);
+        self.add_parse_action_list(lists, &mut packed);
+        if let Some(table) = packed {
+            add_line!(self, "#else");
+            table.emit(&mut self.buffer, self.abi_version);
+            add_line!(self, "#endif");
+        }
 
         Ok(())
     }
 
     fn add_small_parse_table(
         &mut self,
-        parse_table_entries: &mut FxHashMap<ActionListId, u32>,
-        next_parse_action_list_index: &mut u32,
+        offsets: &FxHashMap<ActionListId, u32>,
+        packed: &mut Option<wasm::Packed>,
     ) {
         if self.large_state_count >= self.parse_table.states.len() {
             return;
@@ -1423,28 +1436,18 @@ impl Generator {
                 .saturating_sub(self.large_state_count),
         );
         let mut small_state_rows =
-            FxHashMap::<Vec<((u32, SymbolType), Vec<Symbol>)>, usize>::default();
+            FxHashMap::<Vec<((u32, SymbolType), Vec<Symbol>)>, (usize, usize)>::default();
         let mut symbols_by_value = FxHashMap::<(u32, SymbolType), Vec<Symbol>>::default();
-        let mut terminal_entries = Vec::<(Symbol, ActionListId)>::new();
 
         for state_index in self.large_state_count..self.parse_table.states.len() {
             let state = &self.parse_table.states[state_index];
             symbols_by_value.clear();
 
-            terminal_entries.clear();
-            terminal_entries.extend(state.terminal_entries.iter().map(|(&s, &a)| (s, a)));
-            terminal_entries.sort_unstable_by_key(|(s, _)| self.symbol_order.get(s));
-
             // In a given parse state, many lookahead symbols have the same actions.
             // So in the "small state" representation, group symbols by their action
             // in order to avoid repeating the action.
-            for &(symbol, entry) in &terminal_entries {
-                let entry_id = Self::get_parse_action_list_id(
-                    entry,
-                    &self.parse_table.action_lists,
-                    parse_table_entries,
-                    next_parse_action_list_index,
-                );
+            for (&symbol, entry) in state.terminal_entries.iter() {
+                let entry_id = offsets[entry];
                 symbols_by_value
                     .entry((entry_id, SymbolType::Terminal))
                     .or_default()
@@ -1465,19 +1468,28 @@ impl Generator {
             for (_, symbols) in &mut values_with_symbols {
                 symbols.sort_unstable();
             }
-            values_with_symbols.sort_unstable_by_key(|((value, kind), symbols)| {
-                (symbols.len(), *kind, *value, symbols[0])
-            });
+            // A stable column order lets states with different successors share a layout.
+            values_with_symbols
+                .sort_unstable_by_key(|((_, kind), symbols)| (symbols.len(), *kind, symbols[0]));
 
-            if let Some(&existing_index) = small_state_rows.get(&values_with_symbols) {
-                small_state_indices.push(existing_index);
+            let previous = small_state_rows.get(&values_with_symbols).copied();
+            if let Some(table) = packed {
+                table.small(
+                    self,
+                    state_index,
+                    previous.map(|(_, state)| state),
+                    &values_with_symbols,
+                );
+            }
+            if let Some((offset, _)) = previous {
+                small_state_indices.push(offset);
                 continue;
             }
 
             let row_index = next_table_index;
             small_state_indices.push(row_index);
             self.add_small_parse_table_row(&mut next_table_index, &values_with_symbols);
-            small_state_rows.insert(values_with_symbols, row_index);
+            small_state_rows.insert(values_with_symbols, (row_index, state_index));
         }
 
         dedent!(self);
@@ -1532,13 +1544,20 @@ impl Generator {
         dedent!(self);
     }
 
-    fn add_parse_action_list(&mut self, parse_table_entries: Vec<(u32, ActionListId)>) {
+    fn add_parse_action_list(
+        &mut self,
+        parse_table_entries: Vec<(u32, ActionListId)>,
+        packed: &mut Option<wasm::Packed>,
+    ) {
         add_line!(
             self,
             "static const TSParseActionEntry ts_parse_actions[] = {{"
         );
         indent!(self);
         for (i, id) in parse_table_entries {
+            if let Some(table) = packed {
+                table.action_list(self, id);
+            }
             let actions = self.parse_table.action_lists.get(id);
             add!(
                 self,
@@ -1628,6 +1647,9 @@ impl Generator {
             "TS_PUBLIC const TSLanguage *{language_function_name}(void) {{",
         );
         indent!(self);
+        add_line!(self, "#ifdef TS_PACKED_TABLES");
+        add_line!(self, "ts_unpack_tables();");
+        add_line!(self, "#endif");
         add_line!(self, "static const TSLanguage language = {{");
         indent!(self);
         add_line!(self, ".abi_version = LANGUAGE_VERSION,");
@@ -1740,22 +1762,6 @@ impl Generator {
         add_line!(self, "#ifdef __cplusplus");
         add_line!(self, "}}");
         add_line!(self, "#endif");
-    }
-
-    fn get_parse_action_list_id(
-        id: ActionListId,
-        pool: &ActionListPool,
-        parse_action_list_offsets: &mut FxHashMap<ActionListId, u32>,
-        next_parse_action_list_index: &mut u32,
-    ) -> u32 {
-        if let Some(&index) = parse_action_list_offsets.get(&id) {
-            index
-        } else {
-            let result = *next_parse_action_list_index;
-            parse_action_list_offsets.insert(id, result);
-            *next_parse_action_list_index += 1 + pool.get(id).len() as u32;
-            result
-        }
     }
 
     fn get_field_map_id(
