@@ -11,7 +11,6 @@ use anstyle::{AnsiColor, Color, RgbColor};
 use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
 use log::info;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{
     InputEdit, Language, LogType, ParseOptions, ParseState, Parser, Point, Range, Tree, TreeCursor,
@@ -20,7 +19,8 @@ use tree_sitter::{
 
 use crate::{fuzz::edits::Edit, paint::paint, util};
 
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(json_schema, derive(schemars::JsonSchema))]
 pub struct Stats {
     pub successful_parses: usize,
     pub total_parses: usize,
@@ -878,20 +878,15 @@ fn write_node_text(
     } else {
         let multiline = source.contains('\n');
         for (i, line) in source.split_inclusive('\n').enumerate() {
-            if line.is_empty() {
-                break;
-            }
             let mut node_range = cursor.node().range();
             // For each line of text, adjust the row by shifting it down `i` rows,
             // and adjust the column by setting it to the length of *this* line.
             node_range.start_point.row += i;
+            if i > 0 {
+                node_range.start_point.column = 0;
+            }
             node_range.end_point.row = node_range.start_point.row;
-            node_range.end_point.column = line.len()
-                + if i == 0 {
-                    node_range.start_point.column
-                } else {
-                    0
-                };
+            node_range.end_point.column = node_range.start_point.column + line.len();
             if multiline {
                 writeln!(out)?;
                 if !opts.no_ranges {
@@ -1187,9 +1182,12 @@ pub fn position_for_offset(input: &[u8], offset: usize) -> Result<Point> {
 
 #[cfg(test)]
 mod tests {
-    use tree_sitter::Point;
+    use tree_sitter::{Parser, Point, ffi};
 
-    use super::{offset_for_position, parse_edit_flag};
+    use super::{
+        ParseDebugType, ParseFileOptions, ParseOutput, ParseStats, ParseTheme, offset_for_position,
+        parse_edit_flag, parse_file_at_path,
+    };
 
     #[test]
     fn offset_for_position_uses_zero_based_line_and_column_coordinates() {
@@ -1225,5 +1223,40 @@ mod tests {
         assert_eq!(edit.position, 0);
         assert_eq!(edit.deleted_length, 0);
         assert_eq!(edit.inserted_text, b"X");
+    }
+
+    #[test]
+    fn parse_file_at_path_reads_utf16_in_either_byte_order() {
+        let source = "const a = b;\n";
+        let utf16_le: Vec<u8> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16_be: Vec<u8> = source.encode_utf16().flat_map(u16::to_be_bytes).collect();
+
+        let language = crate::tests::get_language("javascript");
+        let mut parser = Parser::new();
+        for (encoding, source_code) in [
+            (ffi::TSInputEncodingUTF16LE, utf16_le),
+            (ffi::TSInputEncodingUTF16BE, utf16_be),
+        ] {
+            let file = tempfile::NamedTempFile::with_suffix(".js").unwrap();
+            std::fs::write(file.path(), source_code).unwrap();
+
+            let mut stats = ParseStats::default();
+            let mut opts = ParseFileOptions {
+                edits: &[],
+                output: ParseOutput::Quiet,
+                stats: &mut stats,
+                print_time: false,
+                timeout: 0,
+                debug: ParseDebugType::Quiet,
+                debug_graph: false,
+                cancellation_flag: None,
+                encoding: Some(encoding),
+                open_log: false,
+                no_ranges: false,
+                parse_theme: &ParseTheme::default(),
+            };
+            parse_file_at_path(&mut parser, &language, file.path(), "test", 0, &mut opts).unwrap();
+            assert!(stats.parse_summaries[0].successful);
+        }
     }
 }

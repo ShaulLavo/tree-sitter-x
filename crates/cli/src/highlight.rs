@@ -13,13 +13,16 @@ use clap::ValueEnum;
 use log::{info, warn};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
-use tree_sitter::ffi::{self, TSInputEncoding};
-use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter, HtmlRenderer};
+use tree_sitter_highlight::{
+    Encoded, Encoding, HighlightConfiguration, HighlightEvent, Highlighter, HtmlRenderer,
+    write_utf8,
+};
 use tree_sitter_loader::Loader;
 
 pub const HTML_HEAD_HEADER: &str = "
 <!doctype HTML>
 <head>
+  <meta charset=\"utf-8\">
   <title>Tree-sitter Highlighting</title>
   <style>
     body {
@@ -198,10 +201,8 @@ fn parse_style(style: &mut Style, json: Value) {
                 "underline" if value == Value::Bool(true) => {
                     style.ansi = style.ansi.underline();
                 }
-                "color" => {
-                    if let Some(color) = parse_color(value) {
-                        style.ansi = style.ansi.fg_color(Some(color));
-                    }
+                "color" if let Some(color) = parse_color(value) => {
+                    style.ansi = style.ansi.fg_color(Some(color));
                 }
                 _ => {}
             }
@@ -402,7 +403,7 @@ pub struct HighlightOptions {
     pub quiet: bool,
     pub print_time: bool,
     pub cancellation_flag: Arc<AtomicUsize>,
-    pub encoding: Option<TSInputEncoding>,
+    pub encoding: Option<Encoding>,
 }
 
 pub fn highlight(
@@ -477,22 +478,23 @@ pub(crate) fn highlight_source(
     let encoding = match opts.encoding {
         None if source.len() >= 2 => {
             if is_utf16_le_bom(&source[0..2]) {
-                Some(ffi::TSInputEncodingUTF16LE)
+                Encoding::Utf16Le
             } else if is_utf16_be_bom(&source[0..2]) {
-                Some(ffi::TSInputEncodingUTF16BE)
+                Encoding::Utf16Be
             } else {
-                None
+                Encoding::Utf8
             }
         }
-        _ => opts.encoding,
+        _ => opts.encoding.unwrap_or_default(),
     };
 
     let time = Instant::now();
     let mut highlighter = Highlighter::new();
+    let text = Encoded(source, encoding);
     let events = highlighter.highlight(
         config,
-        source,
-        encoding,
+        text,
+        None,
         Some(&opts.cancellation_flag),
         |string| loader.highlight_config_for_injection_string(string),
     )?;
@@ -522,7 +524,7 @@ pub(crate) fn highlight_source(
 fn write_highlight_html(
     events: impl Iterator<Item = Result<HighlightEvent, tree_sitter_highlight::Error>>,
     source: &[u8],
-    encoding: Option<u32>,
+    encoding: Encoding,
     opts: &HighlightOptions,
     layout: HtmlOutput,
     style: HtmlStyling,
@@ -532,7 +534,7 @@ fn write_highlight_html(
         write_html_header(&opts.theme, layout, style, out)?;
     }
     let mut renderer = HtmlRenderer::new();
-    renderer.render_with_encoding(events, source, encoding, &|highlight, output| {
+    renderer.render(events, Encoded(source, encoding), &|highlight, output| {
         write_html_attribute(&opts.theme, style, highlight, output);
     })?;
     if opts.quiet {
@@ -631,7 +633,7 @@ fn write_html_body(
 fn write_highlight_terminal(
     events: impl Iterator<Item = Result<HighlightEvent, tree_sitter_highlight::Error>>,
     source: &[u8],
-    encoding: Option<u32>,
+    encoding: Encoding,
     theme: &Theme,
     out: &mut impl io::Write,
 ) -> Result<()> {
@@ -647,7 +649,7 @@ fn write_highlight_terminal(
             HighlightEvent::Source { start, end } => {
                 let style = style_stack.last().unwrap();
                 write!(out, "{style}")?;
-                tree_sitter_highlight::write_source_utf8(source, encoding, start..end, out)?;
+                write_utf8(out, &source[start..end], encoding)?;
                 write!(out, "{style:#}")?;
             }
         }
@@ -703,6 +705,22 @@ mod tests {
             unsafe { env::set_var("COLORTERM", environment_variable) };
         } else {
             unsafe { env::remove_var("COLORTERM") };
+        }
+    }
+
+    #[test]
+    fn test_write_utf8_decodes_utf16() {
+        let text = "a ü 😀\n";
+        let utf16_le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16_be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for (bytes, encoding) in [
+            (text.as_bytes(), Encoding::Utf8),
+            (&utf16_le[..], Encoding::Utf16Le),
+            (&utf16_be[..], Encoding::Utf16Be),
+        ] {
+            let mut output = Vec::new();
+            write_utf8(&mut output, bytes, encoding).unwrap();
+            assert_eq!(output, text.as_bytes());
         }
     }
 }

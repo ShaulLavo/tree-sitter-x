@@ -1,3 +1,5 @@
+use std::io::Write as _;
+
 use tree_sitter::{InputEdit, Node, Parser, Point, Range, Tree};
 
 use super::helpers::fixtures::get_language;
@@ -566,6 +568,45 @@ fn test_tree_cursor_previous_sibling_across_extra_with_alias() {
 }
 
 #[test]
+fn test_tree_cursor_previous_sibling_over_extra() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("c")).unwrap();
+    let tree = parser.parse("int w = x /* c */ + y;", None).unwrap();
+    let binary = tree
+        .root_node()
+        .named_descendant_for_byte_range(8, 21)
+        .unwrap();
+    assert_eq!(binary.kind(), "binary_expression");
+
+    let mut cursor = binary.walk();
+    assert!(cursor.goto_last_child());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("identifier", Some("right"))
+    );
+    assert!(cursor.goto_previous_sibling());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("+", Some("operator"))
+    );
+    assert!(cursor.goto_previous_sibling());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("comment", None)
+    );
+    assert!(cursor.goto_next_sibling());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("+", Some("operator"))
+    );
+    assert!(cursor.goto_next_sibling());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("identifier", Some("right"))
+    );
+}
+
+#[test]
 fn test_tree_cursor_fields() {
     let mut parser = Parser::new();
     parser.set_language(&get_language("javascript")).unwrap();
@@ -711,6 +752,28 @@ fn test_tree_cursor_child_for_point() {
 }
 
 #[test]
+fn test_tree_cursor_child_for_byte_past_hidden_child() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("python")).unwrap();
+    let tree = parser.parse(r#"x = "\nab\n""#, None).unwrap();
+    let content = tree
+        .root_node()
+        .named_descendant_for_byte_range(5, 11)
+        .unwrap();
+    assert_eq!(content.kind(), "string_content");
+
+    // Byte 8 is in `ab`, which is not a node, so the first child that contains or starts after it
+    // is the second escape sequence. `ab` and the first escape sequence sit in a hidden repetition
+    // that ends after byte 8, which the search has to back out of.
+    let mut cursor = content.walk();
+    assert_eq!(cursor.goto_first_child_for_byte(8), Some(1));
+    assert_eq!(
+        (cursor.node().kind(), cursor.node().byte_range()),
+        ("escape_sequence", 9..11)
+    );
+}
+
+#[test]
 fn test_tree_node_equality() {
     let mut parser = Parser::new();
     parser.set_language(&get_language("rust")).unwrap();
@@ -830,45 +893,106 @@ fn test_get_changed_ranges() {
 }
 
 #[test]
+fn test_get_changed_ranges_with_extra_before_aliased_child() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+    let mut source_code = b"({n'n was already und:\nr}".to_vec();
+    let mut tree = parser.parse(&source_code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(program (ERROR (object (ERROR (identifier) (string_fragment)) (shorthand_property_identifier))))"
+    );
+
+    // The inner ERROR is an extra, followed by an aliased child that the edit turns into a pair.
+    // An extra has no alias, so the bytes before the edit keep their nodes.
+    let edit = Edit {
+        position: index_of(&source_code, "n was"),
+        deleted_length: "n was already un".len(),
+        inserted_text: Vec::new(),
+    };
+    let ranges = get_changed_ranges(&mut parser, &mut tree, &mut source_code, &edit);
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(program (ERROR (object (ERROR (identifier)) (pair key: (property_identifier) value: (identifier)))))"
+    );
+    assert_eq!(
+        ranges,
+        vec![Range {
+            start_byte: 4,
+            end_byte: 8,
+            start_point: Point::new(0, 4),
+            end_point: Point::new(1, 1),
+        }]
+    );
+}
+
+// NOTE: Because it involves error recovery, this test is sensitive to parse table layout and error
+// recovery mechanics. Debug carefully.
+#[test]
 fn test_get_changed_ranges_inside_rebuilt_subtree_with_error() {
-    // Inserting `if g` at the start changes how error recovery reaches the `for` on the last line:
-    // it's lexed as the keyword in the old tree and falls back to an identifier in the new one,
-    // inside a rebuilt `binary_expression` whose summary matches.
-    let mut source_code =
-        b"=p+h(g{h(m{h(\"srp\"k && !mpty(_p_) {\n\tlock(&slock)\n\tvar m j\nfor;m&&f.".to_vec();
+    // Inserting `r h` before the function changes how error recovery resolves its body: `if` is
+    // skipped as an identifier in the old tree and ends up as the keyword in the new one, inside a
+    // rebuilt `function_declaration` whose summary matches.
+    let mut source_code = b"\nfunc n(){a.r if\n}".to_vec();
 
     let mut parser = Parser::new();
     parser.set_language(&get_language("go")).unwrap();
     let mut tree = parser.parse(&source_code, None).unwrap();
-    let for_start = index_of(&source_code, "for");
-    let for_node = tree
+    let if_start = index_of(&source_code, "if");
+    let if_node = tree
         .root_node()
-        .descendant_for_byte_range(for_start, for_start + 3);
-    assert_eq!(for_node.unwrap().kind(), "for");
+        .descendant_for_byte_range(if_start, if_start + 2);
+    assert_eq!(if_node.unwrap().kind(), "identifier");
 
     let edit = Edit {
         position: 0,
         deleted_length: 0,
-        inserted_text: b"if g".to_vec(),
+        inserted_text: b"r h".to_vec(),
     };
     let ranges = get_changed_ranges(&mut parser, &mut tree, &mut source_code, &edit);
-    let for_start = index_of(&source_code, "for");
-    let for_node = tree
+    let if_start = index_of(&source_code, "if");
+    let if_node = tree
         .root_node()
-        .descendant_for_byte_range(for_start, for_start + 3);
-    assert_eq!(for_node.unwrap().kind(), "identifier");
+        .descendant_for_byte_range(if_start, if_start + 2);
+    assert_eq!(if_node.unwrap().kind(), "if");
     assert_eq!(
         ranges,
         vec![
-            range_of(&source_code, "if g="),
             Range {
-                start_byte: for_start,
-                end_byte: for_start + 3,
-                start_point: Point::new(3, 0),
-                end_point: Point::new(3, 3),
+                start_byte: 0,
+                end_byte: 4,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(1, 0),
+            },
+            Range {
+                start_byte: if_start,
+                end_byte: if_start + 2,
+                start_point: Point::new(1, 13),
+                end_point: Point::new(1, 15),
             },
         ]
     );
+}
+
+#[test]
+fn test_get_changed_ranges_in_long_list() {
+    let mut source_code = Vec::new();
+    for i in 0..200 {
+        write!(source_code, "const A{i}:u8={i};").unwrap();
+    }
+
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("rust")).unwrap();
+    let mut tree = parser.parse(&source_code, None).unwrap();
+
+    // The reparse shares the items around the edited one with the old tree.
+    let edit = Edit {
+        position: index_of(&source_code, "100;"),
+        deleted_length: 1,
+        inserted_text: b"x".to_vec(),
+    };
+    let ranges = get_changed_ranges(&mut parser, &mut tree, &mut source_code, &edit);
+    assert_eq!(ranges, vec![range_of(&source_code, "x00")]);
 }
 
 #[test]

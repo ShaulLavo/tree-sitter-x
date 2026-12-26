@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" />
 declare module 'web-tree-sitter' {
 	/**
 	 * A position in a multi-line text document, in terms of rows and columns.
@@ -164,6 +165,7 @@ declare module 'web-tree-sitter' {
 		constructor();
 		/** Delete the parser, freeing its resources. */
 		delete(): void;
+		[Symbol.dispose](): void;
 		/**
 		 * Set the language that the parser should use for parsing.
 		 *
@@ -332,6 +334,7 @@ declare module 'web-tree-sitter' {
 		copy(): Tree;
 		/** Delete the syntax tree, freeing its resources. */
 		delete(): void;
+		[Symbol.dispose](): void;
 		/** Get the root node of the syntax tree. */
 		get rootNode(): Node;
 		/**
@@ -605,6 +608,7 @@ declare module 'web-tree-sitter' {
 		copy(): TreeCursor;
 		/** Delete the tree cursor, freeing its resources. */
 		delete(): void;
+		[Symbol.dispose](): void;
 		/** Get the tree cursor's current {@link Node}. */
 		get currentNode(): Node;
 		/**
@@ -930,6 +934,7 @@ declare module 'web-tree-sitter' {
 		constructor(language: Language, source: string);
 		/** Delete the query, freeing its resources. */
 		delete(): void;
+		[Symbol.dispose](): void;
 		/**
 		 * Iterate over all of the matches in the order that they were found.
 		 *
@@ -1016,6 +1021,7 @@ declare module 'web-tree-sitter' {
 		get currentType(): string | null;
 		/** Delete the lookahead iterator, freeing its resources. */
 		delete(): void;
+		[Symbol.dispose](): void;
 		/**
 		 * Reset the lookahead iterator.
 		 *

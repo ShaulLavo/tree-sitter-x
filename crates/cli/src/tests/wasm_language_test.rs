@@ -1,7 +1,9 @@
-use std::fs;
+use std::{fs, sync::mpsc};
 
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{Language, Parser, Query, QueryCursor, WasmError, WasmErrorKind, WasmStore};
+use tree_sitter::{
+    Language, LogType, Parser, Query, QueryCursor, WasmError, WasmErrorKind, WasmStore,
+};
 
 use crate::tests::helpers::{
     allocations,
@@ -206,6 +208,52 @@ fn test_load_fixture_language_wasm() {
         parser.set_language(&language).unwrap();
         let tree = parser.parse("hello", None).unwrap();
         assert_eq!(tree.root_node().to_sexp(), "(document (zero_width))");
+    });
+}
+
+#[test]
+fn test_wasm_scanner_logging() {
+    allocations::record(|| {
+        let mut parser = Parser::new();
+        parser
+            .set_wasm_store(WasmStore::new(&ENGINE).unwrap())
+            .unwrap();
+        parser
+            .set_language(&get_test_fixture_language_wasm("external_tokens"))
+            .unwrap();
+        let source = "x + %(sup (external) scanner?)";
+
+        // The scanner calls `lexer->log` whether or not a logger is set.
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+
+        let (sender, receiver) = mpsc::channel();
+        parser.set_logger(Some(Box::new(move |log_type, message| {
+            if log_type == LogType::Lex
+                && (message == "failed to format log message"
+                    || message.starts_with("Found a percent string")
+                    || message.starts_with("Lengths:"))
+            {
+                sender.send(message.to_owned()).unwrap();
+            }
+        })));
+
+        // Messages that can't be formatted are logged as placeholders, without
+        // failing the parse.
+        let logged_tree = parser.parse(source, None).unwrap();
+        assert_eq!(
+            logged_tree.root_node().to_sexp(),
+            tree.root_node().to_sexp()
+        );
+        assert_eq!(
+            receiver.try_iter().collect::<Vec<_>>(),
+            [
+                "failed to format log message",
+                "failed to format log message",
+                "Found a percent string delimited by '(' and ')'",
+                "Lengths: -1 2 -3 -17179869184 5, widths: [7   ] [ab]",
+            ]
+        );
     });
 }
 

@@ -157,34 +157,38 @@ static void ts_lexer__get_lookahead(Lexer *self) {
 }
 
 static void ts_lexer_goto(Lexer *self, Length position) {
-  if (position.bytes != self->current_position.bytes) {
+  if (
+    position.bytes != self->current_position.bytes ||
+    !point_eq(position.extent, self->current_position.extent)
+  ) {
     ts_lexer__invalidate_column_data(self);
   }
 
   self->current_position = position;
 
-  // Move to the first valid position at or after the given position.
-  bool found_included_range = false;
-  for (uint32_t i = 0; i < self->included_range_count; i++) {
-    TSRange *included_range = &self->included_ranges[i];
-    if (
-      included_range->end_byte > self->current_position.bytes &&
-      included_range->end_byte > included_range->start_byte
-    ) {
-      if (included_range->start_byte >= self->current_position.bytes) {
-        self->current_position = (Length) {
-          .extent = included_range->start_point,
-          .bytes = included_range->start_byte,
-        };
-      }
-
-      self->current_included_range_index = i;
-      found_included_range = true;
-      break;
-    }
+  // Move to the first valid position at or after the given position. The ranges are sorted and do
+  // not overlap, so their ends never decrease, and the first range that ends after the position is
+  // found by bisection. Empty ranges are skipped.
+  uint32_t index = 0, end = self->included_range_count;
+  while (index < end) {
+    uint32_t middle = index + (end - index) / 2;
+    if (self->included_ranges[middle].end_byte > self->current_position.bytes) end = middle;
+    else index = middle + 1;
   }
+  while (
+    index < self->included_range_count &&
+    self->included_ranges[index].end_byte == self->included_ranges[index].start_byte
+  ) index++;
 
-  if (found_included_range) {
+  if (index < self->included_range_count) {
+    TSRange *included_range = &self->included_ranges[index];
+    if (included_range->start_byte >= self->current_position.bytes) {
+      self->current_position = (Length) {
+        .extent = included_range->start_point,
+        .bytes = included_range->start_byte,
+      };
+    }
+    self->current_included_range_index = index;
     // If the current position is outside of the current chunk of text,
     // then clear out the current chunk of text.
     if (self->chunk && (
@@ -220,6 +224,7 @@ static void ts_lexer_goto(Lexer *self, Length position) {
  * @param skip Whether to mark the consumed codepoint as whitespace.
  */
 static void ts_lexer__do_advance(Lexer *self, bool skip) {
+  if (ts_lexer__eof(&self->data)) return;
   if (self->lookahead_size) {
     if (self->data.lookahead == '\n') {
       self->current_position.extent.row++;
@@ -424,6 +429,7 @@ void ts_lexer_init(Lexer *self) {
 
 void ts_lexer_delete(Lexer *self) {
   ts_free(self->included_ranges);
+  ts_free(self->excluded_before);
 }
 
 void ts_lexer_set_logger(Lexer *self, TSLogger logger) {
@@ -434,13 +440,17 @@ void ts_lexer_set_logger(Lexer *self, TSLogger logger) {
 void ts_lexer_set_input(Lexer *self, TSInput input) {
   self->input = input;
   ts_lexer__clear_chunk(self);
+  ts_lexer__invalidate_column_data(self);
   ts_lexer_goto(self, self->current_position);
 }
 
 // Move the lexer to the given position. This doesn't do any work
 // if the parser is already at the given position.
 void ts_lexer_reset(Lexer *self, Length position) {
-  if (position.bytes != self->current_position.bytes) {
+  if (
+    position.bytes != self->current_position.bytes ||
+    !point_eq(position.extent, self->current_position.extent)
+  ) {
     ts_lexer_goto(self, position);
   }
 }
@@ -465,13 +475,6 @@ void ts_lexer_start(Lexer *self) {
 void ts_lexer_finish(Lexer *self, uint32_t *lookahead_end_byte) {
   if (length_is_undefined(self->token_end_position)) {
     ts_lexer__mark_end(&self->data);
-  }
-
-  // If the token ended at an included range boundary, then its end position
-  // will have been reset to the end of the preceding range. Reset the start
-  // position to match.
-  if (self->token_end_position.bytes < self->token_start_position.bytes) {
-    self->token_start_position = self->token_end_position;
   }
 
   uint32_t current_lookahead_end_byte = self->current_position.bytes + 1;
@@ -517,13 +520,37 @@ bool ts_lexer_set_included_ranges(
   self->included_ranges = ts_realloc(self->included_ranges, size);
   memcpy(self->included_ranges, ranges, size);
   self->included_range_count = count;
-  ts_lexer_goto(self, self->current_position);
+
+  // For each range, the length of the text before it that no range includes.
+  self->excluded_before = ts_realloc(self->excluded_before, count * sizeof(Length));
+  Length excluded = length_zero(), previous_end = length_zero();
+  for (uint32_t i = 0; i < count; i++) {
+    Length start = {.extent = ranges[i].start_point, .bytes = ranges[i].start_byte};
+    excluded = length_add(excluded, length_sub(start, previous_end));
+    self->excluded_before[i] = excluded;
+    previous_end = (Length) {.extent = ranges[i].end_point, .bytes = ranges[i].end_byte};
+  }
+
+  ts_lexer__invalidate_column_data(self);
+  ts_lexer_goto(self, length_zero());
   return true;
 }
 
 TSRange *ts_lexer_included_ranges(const Lexer *self, uint32_t *count) {
   *count = self->included_range_count;
   return self->included_ranges;
+}
+
+IncludedText ts_lexer_included_text(const Lexer *self) {
+  uint32_t last = self->included_range_count - 1;
+  uint32_t hint = self->current_included_range_index;
+  return (IncludedText) {
+    .ranges = self->included_ranges,
+    .excluded_before = self->excluded_before,
+    .range_count = self->included_range_count,
+    .hint = hint < last ? hint : last,
+    .excludes_text = self->excluded_before[last].bytes > 0,
+  };
 }
 
 #undef LOG

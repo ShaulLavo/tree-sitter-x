@@ -54,38 +54,15 @@ const WASI_LIBC_FILES: &[&str] = &[
     "string/wcslen.c",
 ];
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-macos");
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-macos");
-#[cfg(all(
-    target_os = "macos",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-windows");
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-windows");
-#[cfg(all(
-    target_os = "windows",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("arm64-linux");
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const ARCH_OS: Result<&str, LoaderError> = Ok("x86_64-linux");
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-const ARCH_OS: Result<&str, LoaderError> = Err(LoaderError::WasiSDKPlatform);
+const ARCH_OS: Result<&str, LoaderError> = cfg_select! {
+    all(target_os = "macos", target_arch = "aarch64") => Ok("arm64-macos"),
+    all(target_os = "macos", target_arch = "x86_64") => Ok("x86_64-macos"),
+    all(target_os = "windows", target_arch = "aarch64") => Ok("arm64-windows"),
+    all(target_os = "windows", target_arch = "x86_64") => Ok("x86_64-windows"),
+    all(target_os = "linux", target_arch = "aarch64") => Ok("arm64-linux"),
+    all(target_os = "linux", target_arch = "x86_64") => Ok("x86_64-linux"),
+    _ => Err(LoaderError::WasiSDKPlatform),
+};
 
 /// Builds `lib/binding_web/lib/web-tree-sitter.wasm` with the WASI SDK: the runtime, the binding
 /// glue and the libc grammars and extensions may import. `src/wasi-module.ts` instantiates it and
@@ -809,6 +786,7 @@ pub fn run_wasm_stdlib() -> Result<()> {
             "-Wl,--export=__wasm_call_ctors",
             "-Wl,--export=__stack_pointer",
             "-Wl,--export=reset_heap",
+            "-Wl,--export=vsnprintf",
         ])
         .args(&export_flags)
         .arg("-Icrates/language/wasm/include")
@@ -825,7 +803,15 @@ pub fn run_wasm_stdlib() -> Result<()> {
     let wasm_opt_exe = ensure_binaryen_exists()?;
 
     let opt_output = Command::new(&wasm_opt_exe)
-        .args(["stdlib.wasm", "-Os", "-o", "stdlib.wasm"])
+        .args([
+            "stdlib.wasm",
+            "-Os",
+            // These custom sections aren't used at runtime.
+            "--strip-producers",
+            "--strip-target-features",
+            "-o",
+            "stdlib.wasm",
+        ])
         .output()?;
 
     bail_on_err(

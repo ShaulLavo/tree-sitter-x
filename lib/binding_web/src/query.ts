@@ -1050,6 +1050,10 @@ export class Query {
     this[0] = 0;
   }
 
+  [Symbol.dispose](): void {
+    this.delete();
+  }
+
   /**
    * Iterate over all of the matches in the order that they were found.
    *

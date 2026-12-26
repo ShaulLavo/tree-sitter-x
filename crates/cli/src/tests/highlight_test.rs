@@ -1,6 +1,7 @@
 use std::{
     ffi::CString,
     fs,
+    ops::Range,
     os::raw::c_char,
     ptr, slice,
     sync::{
@@ -9,11 +10,15 @@ use std::{
     },
 };
 
+use tree_sitter::{Parser, Point, Tree};
 use tree_sitter_highlight::{
-    Error, Highlight, HighlightConfiguration, HighlightEvent, Highlighter, HtmlRenderer, c,
+    Encoded, Encoding, Error, Highlight, HighlightConfiguration, HighlightEvent, HighlightSource,
+    Highlighter, HtmlRenderer, c,
 };
 
-use super::helpers::fixtures::{get_highlight_config, get_language, get_language_queries_path};
+use super::helpers::fixtures::{
+    get_highlight_config, get_language, get_language_queries_path, get_test_fixture_language,
+};
 
 static JS_HIGHLIGHT: LazyLock<HighlightConfiguration> =
     LazyLock::new(|| get_highlight_config("javascript", Some("injections.scm"), &HIGHLIGHT_NAMES));
@@ -496,7 +501,7 @@ fn test_highlighting_cancellation() {
     let found_cancellation_error = events.any(|event| match event {
         Ok(_) => false,
         Err(Error::Cancelled) => true,
-        Err(Error::InvalidLanguage(_) | Error::Unknown) => {
+        Err(Error::InvalidLanguage(_) | Error::LanguageMismatch | Error::Unknown) => {
             unreachable!("Unexpected error type while iterating events")
         }
     });
@@ -531,7 +536,7 @@ fn test_highlighting_via_c_api() {
         )
     };
 
-    let source_code = c_string("<script>\nconst a = b('c');\nc.d();\n</script>");
+    let source = "<script>\nconst a = b('c');\nc.d();\n</script>";
 
     let js_scope = c_string("source.js");
     let js_injection_regex = c_string("^javascript");
@@ -581,45 +586,58 @@ fn test_highlighting_via_c_api() {
     }
 
     let buffer = c::ts_highlight_buffer_new();
+    let highlight = |source: &[u8], encoding: Encoding| {
+        let highlight = match encoding {
+            Encoding::Utf8 => c::ts_highlighter_highlight,
+            Encoding::Utf16Le => c::ts_highlighter_highlight_utf16_le,
+            Encoding::Utf16Be => c::ts_highlighter_highlight_utf16_be,
+        };
+        unsafe {
+            highlight(
+                highlighter,
+                html_scope.as_ptr(),
+                source.as_ptr().cast::<c_char>(),
+                source.len() as u32,
+                buffer,
+                ptr::null_mut(),
+            );
+        }
 
-    unsafe {
-        c::ts_highlighter_highlight(
-            highlighter,
-            html_scope.as_ptr(),
-            source_code.as_ptr(),
-            source_code.as_bytes().len() as u32,
-            buffer,
-            ptr::null_mut(),
-        );
-    }
+        let output_bytes = unsafe { c::ts_highlight_buffer_content(buffer) };
+        let output_line_offsets = unsafe { c::ts_highlight_buffer_line_offsets(buffer) };
+        let output_len = unsafe { c::ts_highlight_buffer_len(buffer) };
+        let output_line_count = unsafe { c::ts_highlight_buffer_line_count(buffer) };
 
-    let output_bytes = unsafe { c::ts_highlight_buffer_content(buffer) };
-    let output_line_offsets = unsafe { c::ts_highlight_buffer_line_offsets(buffer) };
-    let output_len = unsafe { c::ts_highlight_buffer_len(buffer) };
-    let output_line_count = unsafe { c::ts_highlight_buffer_line_count(buffer) };
+        let output_bytes = unsafe { slice::from_raw_parts(output_bytes, output_len as usize) };
+        let output_line_offsets =
+            unsafe { slice::from_raw_parts(output_line_offsets, output_line_count as usize) };
 
-    let output_bytes = unsafe { slice::from_raw_parts(output_bytes, output_len as usize) };
-    let output_line_offsets =
-        unsafe { slice::from_raw_parts(output_line_offsets, output_line_count as usize) };
+        let mut lines = Vec::with_capacity(output_line_count as usize);
+        for i in 0..(output_line_count as usize) {
+            let line_start = output_line_offsets[i] as usize;
+            let line_end = output_line_offsets
+                .get(i + 1)
+                .map_or(output_bytes.len(), |x| *x as usize);
+            lines.push(
+                str::from_utf8(&output_bytes[line_start..line_end])
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        lines
+    };
 
-    let mut lines = Vec::with_capacity(output_line_count as usize);
-    for i in 0..(output_line_count as usize) {
-        let line_start = output_line_offsets[i] as usize;
-        let line_end = output_line_offsets
-            .get(i + 1)
-            .map_or(output_bytes.len(), |x| *x as usize);
-        lines.push(str::from_utf8(&output_bytes[line_start..line_end]).unwrap());
-    }
-
-    assert_eq!(
-        lines,
-        vec![
-            "&lt;<span class=tag>script</span>&gt;\n",
-            "<span class=keyword>const</span> a = <span class=function>b</span>(<span class=string>&#39;c&#39;</span>);\n",
-            "c.<span class=function>d</span>();\n",
-            "&lt;/<span class=tag>script</span>&gt;\n",
-        ]
-    );
+    let expected = vec![
+        "&lt;<span class=tag>script</span>&gt;\n",
+        "<span class=keyword>const</span> a = <span class=function>b</span>(<span class=string>&#39;c&#39;</span>);\n",
+        "c.<span class=function>d</span>();\n",
+        "&lt;/<span class=tag>script</span>&gt;\n",
+    ];
+    let utf16_le: Vec<u8> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let utf16_be: Vec<u8> = source.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    assert_eq!(highlight(source.as_bytes(), Encoding::Utf8), expected);
+    assert_eq!(highlight(&utf16_le, Encoding::Utf16Le), expected);
+    assert_eq!(highlight(&utf16_be, Encoding::Utf16Be), expected);
 
     unsafe {
         c::ts_highlighter_delete(highlighter);
@@ -687,6 +705,278 @@ fn test_highlighting_with_all_captures_applied() {
 }
 
 #[test]
+fn test_highlighting_utf16() {
+    let source = [
+        "console.log(FOO_BAR, require('y'));",
+        "const ü = function() {};",
+        "x = ü;",
+        "html`<b>${x}</b>`;",
+    ]
+    .join("\n");
+    let utf16_le: Vec<u8> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let utf16_be: Vec<u8> = source.encode_utf16().flat_map(u16::to_be_bytes).collect();
+
+    // The UTF-8 offset of each UTF-16 code unit, to translate the offsets in UTF-16 events.
+    let utf8_offsets = source
+        .char_indices()
+        .flat_map(|(offset, c)| std::iter::repeat_n(offset, c.len_utf16()))
+        .chain([source.len()])
+        .collect::<Vec<_>>();
+
+    let mut highlighter = Highlighter::new();
+    let mut events = |source_code: &[u8], encoding: Encoding| {
+        highlighter
+            .highlight(
+                &JS_HIGHLIGHT,
+                Encoded(source_code, encoding),
+                None,
+                None,
+                &test_language_for_injection_string,
+            )
+            .unwrap()
+            .map(|event| match event.unwrap() {
+                HighlightEvent::Source { start, end } if encoding != Encoding::Utf8 => {
+                    HighlightEvent::Source {
+                        start: utf8_offsets[start / 2],
+                        end: utf8_offsets[end / 2],
+                    }
+                }
+                event => event,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let expected = events(source.as_bytes(), Encoding::Utf8);
+    assert_eq!(events(&utf16_le, Encoding::Utf16Le), expected);
+    assert_eq!(events(&utf16_be, Encoding::Utf16Be), expected);
+}
+
+#[test]
+fn test_highlighting_utf16_surrogates() {
+    let language = get_test_fixture_language("utf16_surrogate_oob");
+    let query = "(supplementary) @string (surrogate) @keyword";
+    let mut config =
+        HighlightConfiguration::new(language, "utf16_surrogate_oob", query, "", "").unwrap();
+    config.configure(&HIGHLIGHT_NAMES);
+    let highlight = |name: &str| Highlight(HIGHLIGHT_NAMES.iter().position(|n| n == name).unwrap());
+
+    // A surrogate pair, then an unpaired lead surrogate.
+    let code_units = [0xD83D_u16, 0xDE00, 0xD83E];
+    let utf16_le: Vec<u8> = code_units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let utf16_be: Vec<u8> = code_units.iter().flat_map(|u| u.to_be_bytes()).collect();
+
+    let mut highlighter = Highlighter::new();
+    for (source, encoding) in [(utf16_le, Encoding::Utf16Le), (utf16_be, Encoding::Utf16Be)] {
+        let events = highlighter
+            .highlight(&config, Encoded(&source, encoding), None, None, |_| None)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                HighlightEvent::HighlightStart(highlight("string")),
+                HighlightEvent::Source { start: 0, end: 4 },
+                HighlightEvent::HighlightEnd,
+                HighlightEvent::HighlightStart(highlight("keyword")),
+                HighlightEvent::Source { start: 4, end: 6 },
+                HighlightEvent::HighlightEnd,
+            ]
+        );
+    }
+}
+
+#[test]
+fn test_highlighting_chunked_source() {
+    for (config, text) in &sample_sources() {
+        for encoding in [Encoding::Utf8, Encoding::Utf16Le] {
+            let (bytes, char_len): (Vec<u8>, fn(char) -> usize) = match encoding {
+                Encoding::Utf16Le => (
+                    text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                    |c| 2 * c.len_utf16(),
+                ),
+                _ => (text.as_bytes().to_vec(), char::len_utf8),
+            };
+            let expected = highlight_events(config, Encoded(&bytes, encoding), None);
+            for chunk_len in [1, 3, 64] {
+                let bounds = chunk_bounds(text, char_len, chunk_len);
+                let source = ChunkedSource {
+                    bytes: &bytes,
+                    bounds: &bounds,
+                };
+                assert_eq!(
+                    highlight_events(config, Encoded(source, encoding), None),
+                    expected,
+                    "{encoding:?}, chunks of {chunk_len}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_highlighting_existing_tree() {
+    let mut parser = Parser::new();
+    for (config, text) in &sample_sources() {
+        parser.set_language(&config.language).unwrap();
+        let tree = parser.parse(text, None).unwrap();
+        assert_eq!(
+            highlight_events(config, text.as_bytes(), Some(&tree)),
+            highlight_events(config, text.as_bytes(), None),
+        );
+
+        let code_units: Vec<u16> = text.encode_utf16().map(u16::to_le).collect();
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let source = Encoded(&bytes, Encoding::Utf16Le);
+        let tree = parser.parse_utf16_le(&code_units, None).unwrap();
+        assert_eq!(
+            highlight_events(config, source, Some(&tree)),
+            highlight_events(config, source, None),
+        );
+    }
+
+    parser.set_language(&RUST_HIGHLIGHT.language).unwrap();
+    let tree = parser.parse("x", None).unwrap();
+    let mut highlighter = Highlighter::new();
+    let result = highlighter.highlight(&JS_HIGHLIGHT, "x", Some(&tree), None, |_| None);
+    assert_eq!(result.err(), Some(Error::LanguageMismatch));
+}
+
+#[test]
+fn test_highlighting_existing_tree_with_included_ranges() {
+    // The tree leaves out `<i>`, so the injected HTML must leave it out too.
+    let source = "html`<b><i></b>`;";
+    let gap = source.find("<i>").unwrap();
+    let range = |start: usize, end: usize| tree_sitter::Range {
+        start_byte: start,
+        end_byte: end,
+        start_point: Point::new(0, start),
+        end_point: Point::new(0, end),
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&JS_HIGHLIGHT.language).unwrap();
+    parser
+        .set_included_ranges(&[range(0, gap), range(gap + 3, source.len())])
+        .unwrap();
+    let tree = parser.parse(source, None).unwrap();
+
+    assert_eq!(
+        to_token_vector_with_tree(source, &JS_HIGHLIGHT, Some(&tree)).unwrap(),
+        [vec![
+            ("html", vec!["function"]),
+            ("`", vec!["string"]),
+            ("<", vec!["string", "punctuation.bracket"]),
+            ("b", vec!["string", "tag"]),
+            (">", vec!["string", "punctuation.bracket"]),
+            ("<i>", vec!["string"]),
+            ("</", vec!["string", "punctuation.bracket"]),
+            ("b", vec!["string", "tag"]),
+            (">", vec!["string", "punctuation.bracket"]),
+            ("`", vec!["string"]),
+            (";", vec!["punctuation.delimiter"]),
+        ]]
+    );
+}
+
+/// Sources with injections, combined injections, local variables and non-ASCII text.
+fn sample_sources() -> [(&'static HighlightConfiguration, String); 4] {
+    let example = |language: &str, file: &str| {
+        let path = get_language_queries_path(language)
+            .parent()
+            .unwrap()
+            .join("examples");
+        fs::read_to_string(path.join(file)).unwrap()
+    };
+    let snippet = [
+        "console.log(FOO_BAR, require('y'));",
+        "const ü = function() {};",
+        "x = ü; // 😀",
+        "html`<b>${x}</b>`;",
+    ]
+    .join("\n");
+    [
+        (&*JS_HIGHLIGHT, example("javascript", "jquery.js")),
+        (&*RUST_HIGHLIGHT, example("rust", "weird-exprs.rs")),
+        (
+            &*EJS_HIGHLIGHT,
+            "<div><% foo() %></div><script> bar() </script>".to_string(),
+        ),
+        (&*JS_HIGHLIGHT, snippet),
+    ]
+}
+
+fn highlight_events(
+    config: &HighlightConfiguration,
+    source: impl HighlightSource,
+    tree: Option<&Tree>,
+) -> Vec<HighlightEvent> {
+    Highlighter::new()
+        .highlight(
+            config,
+            source,
+            tree,
+            None,
+            &test_language_for_injection_string,
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Text split into chunks like a rope's, each ending at a character boundary.
+#[derive(Clone, Copy)]
+struct ChunkedSource<'a> {
+    bytes: &'a [u8],
+    // The start of each chunk, then the end of the text.
+    bounds: &'a [usize],
+}
+
+impl<'a> HighlightSource for ChunkedSource<'a> {
+    type Chunk = &'a [u8];
+    type Chunks = std::vec::IntoIter<&'a [u8]>;
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn chunk_at(&self, byte_offset: usize) -> &'a [u8] {
+        if byte_offset >= self.bytes.len() {
+            return &[];
+        }
+        let i = self.bounds.partition_point(|&bound| bound <= byte_offset);
+        &self.bytes[byte_offset..self.bounds[i]]
+    }
+
+    fn chunks(&self, range: Range<usize>) -> Self::Chunks {
+        let mut chunks = Vec::new();
+        let mut start = range.start;
+        while start < range.end {
+            let end = (start + self.chunk_at(start).len()).min(range.end);
+            chunks.push(&self.bytes[start..end]);
+            start = end;
+        }
+        chunks.into_iter()
+    }
+}
+
+/// Chunk boundaries for `text`, at least `chunk_len` bytes apart, where `char_len` gives each
+/// character's encoded length.
+fn chunk_bounds(text: &str, char_len: fn(char) -> usize, chunk_len: usize) -> Vec<usize> {
+    let mut bounds = vec![0];
+    let mut end = 0;
+    for c in text.chars() {
+        end += char_len(c);
+        if end - bounds.last().unwrap() >= chunk_len {
+            bounds.push(end);
+        }
+    }
+    if *bounds.last().unwrap() < end {
+        bounds.push(end);
+    }
+    bounds
+}
+
+#[test]
 fn test_decode_utf8_lossy() {
     use tree_sitter::LossyUtf8;
 
@@ -749,14 +1039,20 @@ fn to_html<'a>(
         .collect())
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "return type represents structured highlight tokens"
-)]
+type Tokens<'a> = Vec<Vec<(&'a str, Vec<&'static str>)>>;
+
 fn to_token_vector<'a>(
     src: &'a str,
     language_config: &'a HighlightConfiguration,
-) -> Result<Vec<Vec<(&'a str, Vec<&'static str>)>>, Error> {
+) -> Result<Tokens<'a>, Error> {
+    to_token_vector_with_tree(src, language_config, None)
+}
+
+fn to_token_vector_with_tree<'a>(
+    src: &'a str,
+    language_config: &'a HighlightConfiguration,
+    tree: Option<&Tree>,
+) -> Result<Tokens<'a>, Error> {
     let src = src.as_bytes();
     let mut highlighter = Highlighter::new();
     let mut lines = Vec::new();
@@ -765,7 +1061,7 @@ fn to_token_vector<'a>(
     let events = highlighter.highlight(
         language_config,
         src,
-        None,
+        tree,
         None,
         &test_language_for_injection_string,
     )?;
@@ -832,11 +1128,11 @@ enum TestEncoding {
     Be,
 }
 impl TestEncoding {
-    const fn input(self) -> Option<u32> {
+    const fn input(self) -> Encoding {
         match self {
-            Self::Utf8 => None,
-            Self::Le => Some(tree_sitter::ffi::TSInputEncodingUTF16LE),
-            Self::Be => Some(tree_sitter::ffi::TSInputEncodingUTF16BE),
+            Self::Utf8 => Encoding::Utf8,
+            Self::Le => Encoding::Utf16Le,
+            Self::Be => Encoding::Utf16Be,
         }
     }
     fn encode(self, text: &str) -> Vec<u8> {
@@ -873,8 +1169,8 @@ fn encoded_tokens(
     let events = highlighter
         .highlight(
             &ENCODING_JS,
-            bytes,
-            encoding.input(),
+            Encoded(bytes, encoding.input()),
+            None,
             None,
             test_language_for_injection_string,
         )
@@ -932,8 +1228,8 @@ fn encoding_events(bytes: &[u8], encoding: TestEncoding) -> Vec<HighlightEvent> 
     Highlighter::new()
         .highlight(
             &ENCODING_JS,
-            bytes,
-            encoding.input(),
+            Encoded(bytes, encoding.input()),
+            None,
             None,
             test_language_for_injection_string,
         )
@@ -1046,8 +1342,8 @@ fn allocation_control(encoding: TestEncoding) {
         let events = highlighter
             .highlight(
                 &HTML_HIGHLIGHT,
-                &bytes,
-                encoding.input(),
+                Encoded(&bytes, encoding.input()),
+                None,
                 None,
                 |language| {
                     assert_eq!(language, "javascript");
@@ -1089,8 +1385,8 @@ fn test_highlighter_reuse_after_cancelled_utf16_highlight() {
     let cancelled = highlighter
         .highlight(
             &HTML_HIGHLIGHT,
-            &bytes,
-            TestEncoding::Be.input(),
+            Encoded(&bytes, TestEncoding::Be.input()),
+            None,
             Some(&cancellation),
             |_| {
                 cancellation.store(1, Ordering::SeqCst);
@@ -1105,8 +1401,8 @@ fn test_highlighter_reuse_after_cancelled_utf16_highlight() {
     let mut events = highlighter
         .highlight(
             &ENCODING_JS,
-            &bytes,
-            TestEncoding::Le.input(),
+            Encoded(&bytes, TestEncoding::Le.input()),
+            None,
             None,
             test_language_for_injection_string,
         )
@@ -1276,8 +1572,8 @@ fn encoded_html(
     let events = highlighter
         .highlight(
             config,
-            bytes,
-            encoding.input(),
+            Encoded(bytes, encoding.input()),
+            None,
             None,
             test_language_for_injection_string,
         )
@@ -1290,7 +1586,7 @@ fn encoded_html(
             .map(Highlight),
     );
     renderer
-        .render_with_encoding(events, bytes, encoding.input(), &|h, out| {
+        .render(events, Encoded(bytes, encoding.input()), &|h, out| {
             out.extend(HTML_ATTRS[h.0].as_bytes());
         })
         .unwrap();
@@ -1346,10 +1642,9 @@ fn test_highlighting_encoding_split_cr_highlight_lf() {
         let mut renderer = HtmlRenderer::new();
         renderer.set_carriage_return_highlight(Some(Highlight(1)));
         renderer
-            .render_with_encoding(
+            .render(
                 events.into_iter().map(Ok),
-                &bytes,
-                encoding.input(),
+                Encoded(&bytes, encoding.input()),
                 &|_, out| out.extend(b"class=test"),
             )
             .unwrap();
@@ -1431,7 +1726,7 @@ fn cli_encoding_output(program: &str, encoding: TestEncoding, html: bool, auto: 
         quiet: false,
         print_time: false,
         cancellation_flag: std::sync::Arc::new(AtomicUsize::new(0)),
-        encoding: if auto { None } else { encoding.input() },
+        encoding: (!auto).then(|| encoding.input()),
     };
     let mut out = Vec::new();
     highlight_source(
@@ -1498,7 +1793,13 @@ fn test_highlighting_encoding_predicate_buffers_are_query_requested() {
         let mut highlighter = Highlighter::new();
         let (starts, allocated) = rust_bytes_allocated_during(|| {
             highlighter
-                .highlight(&config, &bytes, encoding.input(), None, |_| None)
+                .highlight(
+                    &config,
+                    Encoded(&bytes, encoding.input()),
+                    None,
+                    None,
+                    |_| None,
+                )
                 .unwrap()
                 .map(count_highlight_start)
                 .sum::<usize>()
@@ -1536,7 +1837,13 @@ fn test_highlighting_encoding_malformed_predicate_is_lossy() {
         bytes.extend(encoding.encode("\""));
         let mut highlighter = Highlighter::new();
         let events = highlighter
-            .highlight(&config, &bytes, encoding.input(), None, |_| None)
+            .highlight(
+                &config,
+                Encoded(&bytes, encoding.input()),
+                None,
+                None,
+                |_| None,
+            )
             .unwrap();
         assert_eq!(
             events

@@ -12,7 +12,9 @@ use tree_sitter::{
     Decode, IncludedRangesError, InputEdit, LogType, ParseOptions, ParseState, Parser, Point,
     Range, Tree,
 };
-use tree_sitter_generate::load_grammar_file;
+use tree_sitter_generate::{
+    ExtractTokensError, GenerateError, PrepareGrammarError, load_grammar_file,
+};
 
 use super::helpers::{
     allocations,
@@ -760,6 +762,71 @@ fn test_parsing_after_failed_external_scan_that_depends_on_column() {
 }
 
 #[test]
+fn test_parsing_after_failed_external_scan_without_internal_tokens() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("no_internal_tokens"))
+        .unwrap();
+
+    // The grammar has no internal tokens, so the internal lexer only runs where the external
+    // scanner finds nothing.
+    let tree = parser.parse("ab", None).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), "(source_file (a) (b))");
+
+    let code = "axb";
+    let tree = parser.parse(code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (a) (ERROR (UNEXPECTED 'x')) (b))"
+    );
+    assert_eq!(tree.root_node().end_byte(), code.len());
+}
+
+#[test]
+fn test_parsing_extras_before_eof_without_internal_tokens() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("no_internal_tokens_with_extras"))
+        .unwrap();
+
+    // The scanner skips the trailing newline, finds nothing after it, and returns false, so the
+    // internal lexer has to skip the newline itself before the end of input.
+    let code = "a b\n";
+    let tree = parser.parse(code, None).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), "(source_file (a) (b))");
+    assert_eq!(tree.root_node().end_byte(), code.len());
+}
+
+#[test]
+fn test_parsing_extras_before_eof_with_only_immediate_tokens() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("immediate_tokens_only"))
+        .unwrap();
+
+    // Extras can't precede an immediate token, so the end of input is the only thing that
+    // brings them into the lexer.
+    let code = "xx\n";
+    let tree = parser.parse(code, None).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), "(source_file (x) (x))");
+    assert_eq!(tree.root_node().end_byte(), code.len());
+}
+
+#[test]
+fn test_parsing_unterminated_non_terminal_extra_at_eof() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("rust")).unwrap();
+
+    // A block comment is a non-terminal extra. A missing `*/` ends it at the end of input, and the
+    // parser is then back in the state it was in before the comment.
+    let tree = parser.parse("fn main() {}\n/*", None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (function_item name: (identifier) parameters: (parameters) body: (block)) (block_comment (MISSING \"*/\")))"
+    );
+}
+
+#[test]
 fn test_parsing_after_editing_text_after_a_non_terminal_extra() {
     let mut parser = Parser::new();
     parser
@@ -854,6 +921,246 @@ fn test_parsing_after_editing_text_before_a_missing_token() {
         "(source_file (tagged (identifier)))"
     );
     assert_eq!(tree.root_node().to_sexp(), fresh.root_node().to_sexp());
+}
+
+#[test]
+fn test_parsing_after_editing_text_before_an_empty_node() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("eof_empty_node"))
+        .unwrap();
+
+    // At the end of input `_eol` matches nothing, so the tree has an empty `_eol` after `a`.
+    let mut code = b"CMD a".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (command (argument)))"
+    );
+
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 4,
+            deleted_length: 1,
+            inserted_text: b"b".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (command (argument)))"
+    );
+}
+
+#[test]
+fn test_parsing_after_editing_text_after_an_empty_node() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("eof_empty_node"))
+        .unwrap();
+
+    // The `command` ends with an empty `_eol`. Typing after the spaces leaves it unchanged, so the
+    // reparse reuses it, then has to break it down again for the argument.
+    let mut code = b"CMD   ".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), "(source_file (command))");
+
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 6,
+            deleted_length: 0,
+            inserted_text: b"a".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (command (argument)))"
+    );
+}
+
+#[test]
+fn test_parsing_after_moving_a_token_into_a_repetition_and_back() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("reused_token_in_repetition"))
+        .unwrap();
+
+    let mut code = b"run --opt $a b c".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (value (word)) (fragment (word) (word)))"
+    );
+
+    // `x` becomes the value, so the `$` that started it is now in `fragment`, where the reparse
+    // reuses it.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 9,
+            deleted_length: 0,
+            inserted_text: b" x y".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (value (word)) (fragment (word) (word) (word) (word)))"
+    );
+
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 9,
+            deleted_length: 4,
+            inserted_text: Vec::new(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (value (word)) (fragment (word) (word)))"
+    );
+}
+
+#[test]
+fn test_parsing_after_editing_text_before_an_ambiguous_repetition() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("ambiguous_repetition_end"))
+        .unwrap();
+
+    // The comment can end the second command, or be the last item of its fragment.
+    let mut code = b"run a\nrun m n o \\\n  r # x\n\nrun z\n".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    let expected = concat!(
+        "(source_file (command (fragment (word))) ",
+        "(command (fragment (word) (word) (word) (line_continuation) (word)) (comment)) ",
+        "(command (fragment (word))))"
+    );
+    assert_eq!(tree.root_node().to_sexp(), expected);
+
+    // The reparse reuses the second fragment's repetition, which the first parse regrouped.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 5,
+            deleted_length: 0,
+            inserted_text: b"w".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), expected);
+}
+
+#[test]
+fn test_parsing_after_undoing_an_error_before_an_ambiguous_node() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("ambiguity_after_error"))
+        .unwrap();
+
+    let mut code = b"RUN \"$y\"\nRUN a3\n".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    let expected = concat!(
+        "(source_file ",
+        "(command (string (double_quoted_string (expansion (variable))))) ",
+        "(command (string (unquoted_string))))"
+    );
+    assert_eq!(tree.root_node().to_sexp(), expected);
+
+    // Without its variable, the `$` is an error, and the reparse keeps the tree that splits `a3`.
+    // That tree's last command was reduced after the other tree finished, so undoing the edit must
+    // not reuse it.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 6,
+            deleted_length: 0,
+            inserted_text: b"\nRUN".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 6,
+            deleted_length: 4,
+            inserted_text: Vec::new(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), expected);
+}
+
+#[test]
+fn test_parsing_after_moving_a_comment_out_of_a_string() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("separators_lexed_as_content"))
+        .unwrap();
+
+    let mut code = b"a\n  # c\nb".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    let expected = "(source_file (word) (comment) (word))";
+    let comment_range = Range {
+        start_byte: 4,
+        end_byte: 7,
+        start_point: Point::new(1, 2),
+        end_point: Point::new(1, 5),
+    };
+    assert_eq!(tree.root_node().to_sexp(), expected);
+    assert_eq!(
+        tree.root_node().named_child(1).unwrap().range(),
+        comment_range
+    );
+
+    // Inside the string, the comment is lexed with the whitespace before it, so deleting the quote
+    // must not reuse it at the top level, where that whitespace is skipped.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 0,
+            deleted_length: 0,
+            inserted_text: b"'".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 0,
+            deleted_length: 1,
+            inserted_text: Vec::new(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), expected);
+    assert_eq!(
+        tree.root_node().named_child(1).unwrap().range(),
+        comment_range
+    );
 }
 
 #[test]
@@ -1796,6 +2103,182 @@ fn test_parsing_with_external_scanner_that_uses_included_range_boundaries() {
 }
 
 #[test]
+fn test_parsing_empty_external_token_at_an_included_range_start_after_an_error() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language(
+            "external_unicode_column_alignment",
+        ))
+        .unwrap();
+
+    // The error on `x` ends at the first range end, before the excluded newline.
+    // The empty `_start_list` token at the second range start then sits at that same end.
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, 1),
+            },
+            Range {
+                start_byte: 2,
+                end_byte: 3,
+                start_point: Point::new(1, 0),
+                end_point: Point::new(1, 1),
+            },
+        ])
+        .unwrap();
+    let tree = parser.parse("x\n-", None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(expression (ERROR (UNEXPECTED 'x')) (list (list_item)))"
+    );
+    let error = tree.root_node().child(0).unwrap();
+    assert_eq!(error.start_byte(), 0);
+    assert_eq!(error.end_byte(), 1);
+    assert_eq!(error.start_position(), Point::new(0, 0));
+    assert_eq!(error.end_position(), Point::new(0, 1));
+    let list = tree.root_node().child(1).unwrap();
+    assert_eq!(list.start_position(), Point::new(0, 1));
+    assert_eq!(list.end_position(), Point::new(1, 1));
+}
+
+#[test]
+fn test_parsing_error_starting_at_an_included_range_start() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("json")).unwrap();
+
+    // Whitespace fills the first range and the first unrecognized character sits at the start of
+    // the second range. The error starts at that character instead of the first range end.
+    let source_code = " \n/* gap */\n@1";
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, 1),
+            },
+            Range {
+                start_byte: 12,
+                end_byte: 14,
+                start_point: Point::new(2, 0),
+                end_point: Point::new(2, 2),
+            },
+        ])
+        .unwrap();
+
+    let tree = parser.parse(source_code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(document (ERROR (UNEXPECTED '@')) (number))"
+    );
+    let error = tree.root_node().child(0).unwrap();
+    assert_eq!(error.start_byte(), 12);
+    assert_eq!(error.end_byte(), 13);
+    assert_eq!(error.start_position(), Point::new(2, 0));
+    assert_eq!(error.end_position(), Point::new(2, 1));
+    let number = tree.root_node().child(1).unwrap();
+    assert_eq!(number.start_byte(), 13);
+    assert_eq!(number.end_byte(), 14);
+    assert_eq!(number.start_position(), Point::new(2, 1));
+    assert_eq!(number.end_position(), Point::new(2, 2));
+}
+
+#[test]
+fn test_parsing_error_cost_ignores_excluded_ranges() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+
+    // An excluded gap of 200 lines sits inside a broken construct. Counting the excluded lines in
+    // error costs would make wrapping the construct more expensive than inserting missing tokens.
+    let part1 = "if (a";
+    let gap = "\n".repeat(200);
+    let part2 = " b) { c(); }";
+    let source_code = format!("{part1}{gap}{part2}");
+    let standalone_code = format!("{part1}{part2}");
+
+    let standalone_tree = parser.parse(&standalone_code, None).unwrap();
+
+    let range2_start = part1.len() + gap.len();
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: part1.len(),
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, part1.len()),
+            },
+            Range {
+                start_byte: range2_start,
+                end_byte: source_code.len(),
+                start_point: Point::new(200, 0),
+                end_point: Point::new(200, part2.len()),
+            },
+        ])
+        .unwrap();
+    let ranged_tree = parser.parse(&source_code, None).unwrap();
+
+    assert_eq!(
+        ranged_tree.root_node().to_sexp(),
+        standalone_tree.root_node().to_sexp()
+    );
+    assert_eq!(
+        ranged_tree.root_node().to_sexp(),
+        "(program (if_statement condition: (parenthesized_expression (identifier) (ERROR (identifier))) consequence: (statement_block (expression_statement (call_expression function: (identifier) arguments: (arguments))))))"
+    );
+}
+
+#[test]
+fn test_parsing_with_reused_parser_after_included_ranges_change() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+
+    // First parse leaves the lexer at byte 3 with row 3, column 0.
+    parser
+        .set_included_ranges(&[Range {
+            start_byte: 3,
+            end_byte: 7,
+            start_point: Point::new(3, 0),
+            end_point: Point::new(3, 4),
+        }])
+        .unwrap();
+    let _ = parser.parse("\n\n\nabc;", None).unwrap();
+
+    // Build an old tree on a different text where byte 3 is at row 0, column 3.
+    let mut other_parser = Parser::new();
+    other_parser
+        .set_language(&get_language("javascript"))
+        .unwrap();
+    let mut old_tree = other_parser.parse("abc + 1;", None).unwrap();
+    old_tree.edit(&InputEdit {
+        start_byte: 4,
+        old_end_byte: 7,
+        new_end_byte: 7,
+        start_position: Point::new(0, 4),
+        old_end_position: Point::new(0, 7),
+        new_end_position: Point::new(0, 7),
+    });
+
+    // Clear the included ranges and reparse with the reused parser. Reusing `abc` leaves the
+    // parser at byte 3, where the lexer must not keep row 3 from the previous parse.
+    parser.set_included_ranges(&[]).unwrap();
+    let tree = parser.parse("abc * 2;", Some(&old_tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(program (expression_statement (binary_expression left: (identifier) right: (number))))"
+    );
+    let expr = tree.root_node().child(0).unwrap().child(0).unwrap();
+    let op = expr.child(1).unwrap();
+    let right = expr.child(2).unwrap();
+    assert_eq!(op.start_position(), Point::new(0, 4));
+    assert_eq!(op.end_position(), Point::new(0, 5));
+    assert_eq!(right.start_position(), Point::new(0, 6));
+    assert_eq!(right.end_position(), Point::new(0, 7));
+}
+
+#[test]
 fn test_parsing_with_a_newly_excluded_range() {
     let mut source_code = String::from("<div><span><%= something %></span></div>");
 
@@ -2161,13 +2644,16 @@ fn test_parsing_with_scanner_logging() {
         .set_language(&get_test_fixture_language("external_tokens"))
         .unwrap();
 
-    let mut found = false;
-    // SAFETY: the logger borrows `found` and is only invoked during the `parse`
-    // call below, while `found` is in scope.
+    let mut messages = Vec::new();
+    // SAFETY: the logger borrows `messages` and is only invoked during the
+    // `parse` call below, while `messages` is in scope.
     unsafe {
         parser.set_logger_unchecked(Some(Box::new(|log_type, message| {
-            if log_type == LogType::Lex && message == "Found a percent string" {
-                found = true;
+            if log_type == LogType::Lex
+                && (message.starts_with("Found a percent string")
+                    || message.starts_with("Lengths:"))
+            {
+                messages.push(message.to_owned());
             }
         })));
     }
@@ -2175,7 +2661,13 @@ fn test_parsing_with_scanner_logging() {
     let source_code = "x + %(sup (external) scanner?)";
 
     parser.parse(source_code, None).unwrap();
-    assert!(found);
+    assert_eq!(
+        messages,
+        [
+            "Found a percent string delimited by '(' and ')'",
+            "Lengths: -1 2 -3 -17179869184 5, widths: [7   ] [ab]",
+        ]
+    );
 }
 
 #[test]
@@ -2186,6 +2678,31 @@ fn test_parsing_get_column_at_eof() {
         .unwrap();
 
     parser.parse("a", None).unwrap();
+}
+
+#[test]
+fn test_parsing_get_column_past_the_included_ranges() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("depends_on_column"))
+        .unwrap();
+
+    // The only included range is empty and at the start of a line, so the lexer starts past the
+    // included ranges, and the scanner asks for the column there with more text after it.
+    parser
+        .set_included_ranges(&[Range {
+            start_byte: 1,
+            end_byte: 1,
+            start_point: Point::new(1, 0),
+            end_point: Point::new(1, 0),
+        }])
+        .unwrap();
+    let tree = parser.parse("\nx", None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(x_is_at (even_column) (MISSING \"x\"))"
+    );
+    assert_eq!(tree.root_node().end_byte(), 1);
 }
 
 #[test]
@@ -2388,126 +2905,25 @@ fn test_decode_utf24le() {
 
 #[test]
 fn test_grammars_that_should_not_compile() {
-    assert!(
-        generate_parser(
-            r#"
+    match generate_parser(
+        r#"
         {
             "name": "issue_1111",
             "rules": {
                 "source_file": { "type": "STRING", "value": "" }
-            },
+            }
         }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1271",
-            "rules": {
-                "source_file": { "type": "SYMBOL", "name": "identifier" },
-                "identifier": {
-                    "type": "TOKEN",
-                    "content": {
-                        "type": "REPEAT",
-                        "content": { "type": "PATTERN", "value": "a" }
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1156_expl_1",
-            "rules": {
-                "source_file": {
-                    "type": "TOKEN",
-                    "content": {
-                        "type": "REPEAT",
-                        "content": { "type": "STRING", "value": "c" }
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1156_expl_2",
-            "rules": {
-                "source_file": {
-                    "type": "TOKEN",
-                    "content": {
-                        "type": "CHOICE",
-                        "members": [
-                            { "type": "STRING", "value": "e" },
-                            { "type": "BLANK" }
-                        ]
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1156_expl_3",
-            "rules": {
-                "source_file": {
-                    "type": "IMMEDIATE_TOKEN",
-                    "content": {
-                        "type": "REPEAT",
-                        "content": { "type": "STRING", "value": "p" }
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1156_expl_4",
-            "rules": {
-                "source_file": {
-                    "type": "IMMEDIATE_TOKEN",
-                    "content": {
-                        "type": "CHOICE",
-                        "members": [
-                            { "type": "STRING", "value": "r" },
-                            { "type": "BLANK" }
-                        ]
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
+        "#,
+    ) {
+        Err(GenerateError::Prepare(error)) => assert_eq!(
+            error,
+            PrepareGrammarError::ExtractTokens(ExtractTokensError::EmptyString(
+                "source_file".into()
+            ))
+        ),
+        Err(error) => panic!("unexpected error: {error}"),
+        Ok(_) => panic!("generated a parser"),
+    }
 }
 
 const fn simple_range(start: usize, end: usize) -> Range {
@@ -2600,6 +3016,131 @@ fn test_error_recovery_checks_versions_after_failed_missing_token_reduction() {
         .unwrap();
 
     assert_eq!(tree.root_node().end_byte(), input.len());
+}
+
+#[test]
+fn test_error_recovery_with_tokens_that_match_the_empty_string() {
+    // Each grammar's only token can match the empty string, but nothing in the input.
+    for (grammar_json, input) in [
+        (
+            r#"
+            {
+                "name": "issue_1271",
+                "rules": {
+                    "source_file": { "type": "SYMBOL", "name": "identifier" },
+                    "identifier": {
+                        "type": "TOKEN",
+                        "content": {
+                            "type": "REPEAT",
+                            "content": { "type": "PATTERN", "value": "a" }
+                        }
+                    }
+                }
+            }
+            "#,
+            "b",
+        ),
+        (
+            r#"
+            {
+                "name": "issue_1156_expl_1",
+                "rules": {
+                    "source_file": {
+                        "type": "TOKEN",
+                        "content": {
+                            "type": "REPEAT",
+                            "content": { "type": "STRING", "value": "c" }
+                        }
+                    }
+                }
+            }
+            "#,
+            "x",
+        ),
+        (
+            r#"
+            {
+                "name": "issue_1156_expl_2",
+                "rules": {
+                    "source_file": {
+                        "type": "TOKEN",
+                        "content": {
+                            "type": "CHOICE",
+                            "members": [
+                                { "type": "STRING", "value": "e" },
+                                { "type": "BLANK" }
+                            ]
+                        }
+                    }
+                }
+            }
+            "#,
+            "x",
+        ),
+        (
+            r#"
+            {
+                "name": "issue_1156_expl_3",
+                "rules": {
+                    "source_file": {
+                        "type": "IMMEDIATE_TOKEN",
+                        "content": {
+                            "type": "REPEAT",
+                            "content": { "type": "STRING", "value": "p" }
+                        }
+                    }
+                }
+            }
+            "#,
+            "x",
+        ),
+        (
+            r#"
+            {
+                "name": "issue_1156_expl_4",
+                "rules": {
+                    "source_file": {
+                        "type": "IMMEDIATE_TOKEN",
+                        "content": {
+                            "type": "CHOICE",
+                            "members": [
+                                { "type": "STRING", "value": "r" },
+                                { "type": "BLANK" }
+                            ]
+                        }
+                    }
+                }
+            }
+            "#,
+            "x",
+        ),
+    ] {
+        let (parser_name, parser_code) = generate_parser(grammar_json).unwrap();
+        let mut parser = Parser::new();
+        parser
+            .set_language(&get_test_language(&parser_name, &parser_code, None))
+            .unwrap();
+
+        let mut progress_checks = 0;
+        let tree = parser
+            .parse_with_options(
+                &mut |offset, _| &input.as_bytes()[offset..],
+                None,
+                Some(ParseOptions::new().progress_callback(&mut |_| {
+                    progress_checks += 1;
+                    if progress_checks > 100 {
+                        // error recovery should skip the input rather than the empty token
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })),
+            )
+            .unwrap_or_else(|| panic!("{parser_name}: error recovery didn't finish"));
+        let root = tree.root_node();
+        assert_eq!(root.end_byte(), input.len(), "{parser_name}");
+        assert!(root.has_error(), "{parser_name}");
+    }
 }
 
 #[test]

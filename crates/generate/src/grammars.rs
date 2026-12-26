@@ -1,10 +1,11 @@
 use rustc_hash::FxHashMap;
 
 use super::{
-    nfa::Nfa,
+    nfa::{Nfa, NfaStateId},
     rules::{Symbol, TokenSet},
 };
 use crate::{
+    nfa::NfaState,
     node_types::ChildType,
     rules::{
         Alias, AliasMap, Associativity, ExternalTokenIndex, NonTerminalIndex, Precedence, RuleId,
@@ -62,13 +63,18 @@ pub struct LexicalVariable {
     pub name: StrId,
     pub kind: VariableType,
     pub implicit_precedence: i32,
-    pub start_state: u32,
+    pub start_state: NfaStateId,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LexicalGrammar {
     pub nfa: Nfa,
     pub variables: Vec<LexicalVariable>,
+    pub eof_start_state: NfaStateId,
+    /// Whether a token or separator has an explicit null character, which until 0.29 can also
+    /// match the end of input (see [`Diagnostic::NullCharacter`](crate::Diagnostic)).
+    // TODO: Remove during the 0.29 release cycle, along with its use in `TakeableTokens::new`.
+    pub has_null_character: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -374,7 +380,7 @@ impl VariableType {
 impl LexicalGrammar {
     pub fn variable_indices_for_nfa_states<'a>(
         &'a self,
-        state_ids: &'a [u32],
+        state_ids: &'a [NfaStateId],
     ) -> impl Iterator<Item = usize> + 'a {
         let mut prev = None;
         state_ids.iter().filter_map(move |state_id| {
@@ -389,12 +395,70 @@ impl LexicalGrammar {
     }
 
     #[must_use]
-    pub fn variable_index_for_nfa_state(&self, state_id: u32) -> usize {
+    pub fn variable_index_for_nfa_state(&self, state_id: NfaStateId) -> usize {
         // The NFA is built in reverse (accept state first, entry state last), so
         // each variable's `start_state` is the last (highest) NFA state allocated
         // for it. These values are monotonically increasing, so we can binary
         // search for the first variable whose start_state >= state_id.
         self.variables.partition_point(|v| v.start_state < state_id)
+    }
+
+    /// Whether an NFA state belongs to the end of input rather than a token. The end of input's
+    /// NFA states come after every token's, up to its start state.
+    #[must_use]
+    pub fn is_eof_nfa_state(&self, state_id: NfaStateId) -> bool {
+        let first_eof_state = self
+            .variables
+            .last()
+            .map_or(0, |v| v.start_state.index() + 1);
+        (first_eof_state..=self.eof_start_state.index()).contains(&state_id.index())
+    }
+
+    /// Whether a token can match the empty string, which is equivalent to its NFA reaching an
+    /// accept state without consuming a character. `reached` is scratch space.
+    pub fn token_matches_empty(&self, index: usize, reached: &mut Vec<NfaStateId>) -> bool {
+        self.reaches_without_consuming(self.variables[index].start_state, reached, |state| {
+            matches!(state, NfaState::Accept { .. })
+        })
+    }
+
+    /// Whether the lexer can skip a separator from `start`, which is equivalent to the NFA reaching
+    /// a separator's advance state without consuming a character. `reached` is scratch space.
+    pub fn can_skip_separators(&self, start: NfaStateId, reached: &mut Vec<NfaStateId>) -> bool {
+        self.reaches_without_consuming(start, reached, |state| {
+            matches!(state, NfaState::Advance { is_sep: true, .. })
+        })
+    }
+
+    /// Whether the NFA reaches a state that satisfies `found` from `start` without consuming a
+    /// character. `reached` is scratch space.
+    fn reaches_without_consuming(
+        &self,
+        start: NfaStateId,
+        reached: &mut Vec<NfaStateId>,
+        found: impl Fn(&NfaState) -> bool,
+    ) -> bool {
+        reached.clear();
+        reached.push(start);
+        let mut i = 0;
+        while let Some(&id) = reached.get(i) {
+            let state = &self.nfa.states[id.index()];
+            if found(state) {
+                return true;
+            }
+            match state {
+                NfaState::Split(left, right) => {
+                    for next in [left, right] {
+                        if !reached.contains(next) {
+                            reached.push(*next);
+                        }
+                    }
+                }
+                NfaState::Advance { .. } | NfaState::Accept { .. } | NfaState::EndOfInput => {}
+            }
+            i += 1;
+        }
+        false
     }
 }
 

@@ -45,7 +45,7 @@ use super::{
 use crate::{
     bitvec::BitVec,
     grammars::{InputGrammar, PrecedenceEntry, ProductionStore, VariableType},
-    nfa::NfaState,
+    nfa::NfaStateId,
     rules::{Symbol, SymbolView},
     strpool::StrPool,
 };
@@ -56,14 +56,14 @@ pub type PrepareGrammarResult<T> = Result<T, PrepareGrammarError>;
 #[error(transparent)]
 pub enum PrepareGrammarError {
     ValidatePrecedences(#[from] ValidatePrecedenceError),
-    ValidateIndirectRecursion(#[from] IndirectRecursionError),
+    ValidateSingleSymbolCycles(#[from] SingleSymbolCycleError),
     ExpandRepeats(#[from] ExpandRepeatsError),
     InternSymbols(#[from] InternSymbolsError),
     ExtractTokens(#[from] ExtractTokensError),
     FlattenGrammar(#[from] FlattenGrammarError),
     ExpandTokens(#[from] ExpandTokensError),
     ProcessInlines(#[from] ProcessInlinesError),
-    ValidateExtras(#[from] EmptyStringExtraError),
+    ValidateExtras(#[from] ValidateExtrasError),
 }
 
 pub type ValidatePrecedenceResult<T> = Result<T, ValidatePrecedenceError>;
@@ -76,11 +76,14 @@ pub enum ValidatePrecedenceError {
 }
 
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
-pub struct IndirectRecursionError(pub Box<[Box<str>]>);
+pub struct SingleSymbolCycleError(pub Box<[Box<str>]>);
 
-impl std::fmt::Display for IndirectRecursionError {
+impl std::fmt::Display for SingleSymbolCycleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Grammar contains an indirectly recursive rule: ")?;
+        write!(
+            f,
+            "Grammar contains a cycle of single-symbol alternatives: "
+        )?;
         for (i, symbol) in self.0.iter().enumerate() {
             if i > 0 {
                 write!(f, " -> ")?;
@@ -91,6 +94,15 @@ impl std::fmt::Display for IndirectRecursionError {
     }
 }
 
+pub type ValidateExtrasResult<T> = Result<T, ValidateExtrasError>;
+
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+#[error(transparent)]
+pub enum ValidateExtrasError {
+    EmptyString(#[from] EmptyStringExtraError),
+    EofEnding(#[from] EofEndingExtraError),
+}
+
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 #[error(
     "The extra rule `{0}` matches the empty string.
@@ -99,6 +111,29 @@ Tree-sitter does not support extras that match the empty string.
 "
 )]
 pub struct EmptyStringExtraError(pub Box<str>);
+
+/// A non-terminal extra that can end with `eof()`.
+#[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EofEndingExtraError {
+    /// The extra rule.
+    pub extra: Box<str>,
+    /// The rule that ends with `eof()`: the extra itself, or a rule that can end it.
+    pub rule: Box<str>,
+}
+
+impl std::fmt::Display for EofEndingExtraError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.rule == self.extra {
+            write!(f, "The extra rule `{}` can end with `eof()`.", self.extra)
+        } else {
+            write!(
+                f,
+                "The extra rule `{}` can end with the rule `{}`, which can end with `eof()`.",
+                self.extra, self.rule
+            )
+        }
+    }
+}
 
 #[derive(Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 #[error("Undeclared precedence '{}' in rule '{}'", self.precedence, self.rule)]
@@ -146,13 +181,13 @@ pub fn prepare_grammar(
 
     let interned_meta = intern_symbols(&mut g, diagnostics)?;
     let pending_tokens = extract_tokens(&mut g, &interned_meta)?;
-    let (mut ext_meta, lexical_grammar) = pending_tokens.expand_and_commit()?;
-    expand_repeats(&mut g, &mut ext_meta)?;
+    let (mut ext_meta, lexical_grammar) = pending_tokens.expand_and_commit(diagnostics)?;
+    expand_repeats(&mut g, &mut ext_meta, &lexical_grammar)?;
 
     let mut state = FlattenState::default();
     let mut out = ProductionStore::default();
     flatten_grammar(&g, &ext_meta, &mut state, &mut out)?;
-    validate_indirect_recursion(&g, &out)?;
+    validate_single_symbol_cycles(&g, &out)?;
     validate_extras(&g, &ext_meta.extra_symbols, &lexical_grammar, &out)?;
 
     let default_aliases =
@@ -169,13 +204,13 @@ pub fn prepare_grammar(
     })
 }
 
-/// Check for indirect recursion cycles in the grammar that can cause infinite loops while
-/// parsing. An indirect recursion cycle occurs when a non-terminal can derive itself through
-/// a chain of single-symbol productions (e.g., A -> B, B -> A).
-fn validate_indirect_recursion(
+/// Check for recursion cycles in the grammar that can cause infinite loops while parsing. A
+/// cycle occurs when a non-terminal can derive itself through a chain of one or more
+/// single-symbol productions (e.g., A -> A, or A -> B, B -> A).
+fn validate_single_symbol_cycles(
     grammar: &InputGrammar,
     productions: &ProductionStore,
-) -> Result<(), IndirectRecursionError> {
+) -> Result<(), SingleSymbolCycleError> {
     let mut epsilon_transitions = IndexMap::new();
     for (variable, &(start, end)) in grammar.variables.iter().zip(&productions.var_prods) {
         let symbols = productions.productions[start as usize..end as usize]
@@ -186,8 +221,6 @@ fn validate_indirect_recursion(
                 _ => None,
             })
             .map(|index| grammar.variables[usize::from(index)].name)
-            // Rules that *directly* reference themselves don't cause a parsing loop.
-            .filter(|&name| name != variable.name)
             .collect::<BTreeSet<_>>();
         epsilon_transitions.insert(variable.name, symbols);
     }
@@ -202,7 +235,7 @@ fn validate_indirect_recursion(
                 .iter()
                 .map(|&s| grammar.pool.resolve(s).to_string().into())
                 .collect();
-            return Err(IndirectRecursionError(cycle_symbols));
+            return Err(SingleSymbolCycleError(cycle_symbols));
         }
     }
 
@@ -240,15 +273,18 @@ fn get_cycle(
     None
 }
 
-/// Reject extras that can match the empty string through internal tokens and rules.
-/// Parsing an extra doesn't change the parse state, so the parser could keep parsing
-/// an empty one at the same position.
+/// Reject extras that the parser cannot handle. Parsing an extra does not change the parse state,
+/// so an extra cannot:
+/// - match the empty string through internal tokens and rules, or the parser could keep parsing one
+///   at the same position.
+/// - end with `eof()`, if it is a non-terminal. Nothing after an extra checks where it ended, so
+///   the parser ends one without looking at the next token.
 fn validate_extras(
     grammar: &InputGrammar,
     extra_symbols: &[Symbol],
     lexical_grammar: &LexicalGrammar,
     productions: &ProductionStore,
-) -> Result<(), EmptyStringExtraError> {
+) -> ValidateExtrasResult<()> {
     let mut empty = EmptyMatches::new(lexical_grammar, productions);
     for symbol in extra_symbols {
         let (matches_empty, name) = match symbol.view() {
@@ -268,7 +304,49 @@ fn validate_extras(
             SymbolView::End | SymbolView::EndOfNonTerminalExtra => unreachable!(),
         };
         if matches_empty {
-            return Err(EmptyStringExtraError(grammar.pool.resolve(name).into()));
+            Err(EmptyStringExtraError(grammar.pool.resolve(name).into()))?;
+        }
+    }
+
+    // The rules that can end a non-terminal extra, by index. A rule without `eof()` is fine
+    // wherever it ends an extra, so the walks from different extras share these.
+    let mut reached = BitVec::new();
+    reached.resize(productions.var_prods.len(), false);
+    let mut stack = Vec::new();
+    for extra in extra_symbols
+        .iter()
+        .filter_map(|symbol| symbol.non_terminal_index())
+    {
+        let extra = usize::from(extra);
+        if reached[extra] {
+            continue;
+        }
+        reached.set(extra, true);
+        stack.push(extra);
+        while let Some(index) = stack.pop() {
+            let (start, end) = productions.var_prods[index];
+            for id in start..end {
+                let production = productions.production(id);
+                if production.requires_eof_lookahead {
+                    Err(EofEndingExtraError {
+                        extra: grammar.pool.resolve(grammar.variables[extra].name).into(),
+                        rule: grammar.pool.resolve(grammar.variables[index].name).into(),
+                    })?;
+                }
+                // A rule in the last step ends the extra wherever this production does. A rule in
+                // an earlier step ends it only where the steps after it match nothing, which takes
+                // an `eof()` that this walk reaches through the last step.
+                let last_rule = production
+                    .steps
+                    .last()
+                    .and_then(|step| step.non_terminal_index());
+                if let Some(next) = last_rule.map(usize::from)
+                    && !reached[next]
+                {
+                    reached.set(next, true);
+                    stack.push(next);
+                }
+            }
         }
     }
     Ok(())
@@ -279,7 +357,7 @@ struct EmptyMatches<'a> {
     lexical_grammar: &'a LexicalGrammar,
     productions: &'a ProductionStore,
     /// The NFA states reached so far while checking a token
-    reached: Vec<u32>,
+    reached: Vec<NfaStateId>,
     /// Rules that have been checked, or are being checked
     checked_rules: BitVec,
     /// The checked rules that can match the empty string
@@ -316,27 +394,10 @@ impl<'a> EmptyMatches<'a> {
         }
     }
 
-    /// Whether the token's NFA can reach an accept state without consuming a character
+    /// Whether the token can match the empty string.
     fn token(&mut self, index: usize) -> bool {
-        self.reached.clear();
-        self.reached
-            .push(self.lexical_grammar.variables[index].start_state);
-        let mut i = 0;
-        while let Some(&id) = self.reached.get(i) {
-            match &self.lexical_grammar.nfa.states[id as usize] {
-                NfaState::Accept { .. } => return true,
-                NfaState::Split(left, right) => {
-                    for next in [left, right] {
-                        if !self.reached.contains(next) {
-                            self.reached.push(*next);
-                        }
-                    }
-                }
-                NfaState::Advance { .. } => {}
-            }
-            i += 1;
-        }
-        false
+        self.lexical_grammar
+            .token_matches_empty(index, &mut self.reached)
     }
 
     /// Whether every step of one of the rule's productions can match the empty string.
@@ -555,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_indirect_recursion() {
+    fn test_validate_single_symbol_cycles() {
         // a -> b -> a
         let case1 = build_grammar(|p| {
             let b_ref = named(p, "b");
@@ -574,7 +635,7 @@ mod tests {
                 },
             ]
         });
-        // A direct self-reference is allowed.
+        // ia -> a
         let case2 = build_grammar(|p| {
             let a = named(p, "a");
             vec![Variable {
@@ -650,19 +711,15 @@ mod tests {
             ]
         });
 
-        let err1 = IndirectRecursionError(["a".into(), "b".into(), "a".into()].into());
-        let err3 = IndirectRecursionError(["b".into(), "c".into(), "d".into(), "b".into()].into());
-        let err4 = IndirectRecursionError(["b".into(), "c".into(), "b".into()].into());
+        let err1 = SingleSymbolCycleError(["a".into(), "b".into(), "a".into()].into());
+        let err2 = SingleSymbolCycleError(["a".into(), "a".into()].into());
+        let err3 = SingleSymbolCycleError(["b".into(), "c".into(), "d".into(), "b".into()].into());
+        let err4 = SingleSymbolCycleError(["b".into(), "c".into(), "b".into()].into());
 
-        for (g, expected) in [
-            (case1, Some(err1)),
-            (case2, None),
-            (case3, Some(err3)),
-            (case4, Some(err4)),
-        ] {
+        for (g, expected) in [(case1, err1), (case2, err2), (case3, err3), (case4, err4)] {
             assert_eq!(
-                prepare_grammar(g, &mut Vec::new()).err(),
-                expected.map(PrepareGrammarError::from)
+                prepare_grammar(g, &mut Vec::new()).err().unwrap(),
+                PrepareGrammarError::from(expected)
             );
         }
     }
@@ -780,8 +837,9 @@ mod tests {
         ] {
             assert_eq!(
                 prepare_grammar(grammar, &mut Vec::new()).err(),
-                matches_empty
-                    .then(|| PrepareGrammarError::from(EmptyStringExtraError("comment".into())))
+                matches_empty.then(|| PrepareGrammarError::ValidateExtras(
+                    ValidateExtrasError::EmptyString(EmptyStringExtraError("comment".into()))
+                ))
             );
         }
     }
@@ -836,9 +894,9 @@ mod tests {
         // The same memo must still identify the second extra as nullable.
         assert_eq!(
             prepare_grammar(grammar, &mut Vec::new()).err(),
-            Some(PrepareGrammarError::ValidateExtras(EmptyStringExtraError(
-                "second".into()
-            )))
+            Some(PrepareGrammarError::ValidateExtras(
+                ValidateExtrasError::EmptyString(EmptyStringExtraError("second".into()))
+            ))
         );
     }
 
@@ -858,6 +916,112 @@ mod tests {
 
         // Both tokens can match empty, but neither is shifted as an extra symbol.
         assert!(prepare_grammar(grammar, &mut Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn test_repeats_that_match_the_empty_string() {
+        // `rules`, with `ext` as an external token
+        fn grammar(
+            rules: impl FnOnce(&mut RulePool) -> Vec<(&'static str, RuleId)>,
+        ) -> InputGrammar {
+            let mut grammar = build_grammar(|p| {
+                rules(p)
+                    .into_iter()
+                    .map(|(name, root)| Variable {
+                        name: p.intern(name),
+                        root,
+                    })
+                    .collect()
+            });
+            let ext = named(&mut grammar.pool, "ext");
+            grammar.external_roots.push(ext);
+            grammar
+        }
+
+        for (grammar, rejected_rule) in [
+            // A token that can match the empty string
+            (
+                grammar(|p| {
+                    let token = pattern(p, "a?");
+                    let repeat = p.repeat(token);
+                    let end = leaf(p, "end");
+                    vec![("source", p.seq(&[repeat, end]))]
+                }),
+                Some("source"),
+            ),
+            // Blanks alone
+            (
+                grammar(|p| {
+                    let b = leaf(p, "b");
+                    let blank = p.blank();
+                    let optional_b = p.choice(&[b, blank]);
+                    let repeat = p.repeat(optional_b);
+                    let end = leaf(p, "end");
+                    vec![("source", p.seq(&[repeat, end]))]
+                }),
+                Some("source"),
+            ),
+            // A rule whose other steps can match nothing
+            (
+                grammar(|p| {
+                    let source = {
+                        let h = named(p, "h");
+                        let repeat = p.repeat(h);
+                        let end = leaf(p, "end");
+                        p.seq(&[repeat, end])
+                    };
+                    let h = {
+                        let b = leaf(p, "b");
+                        let blank = p.blank();
+                        let optional_b = p.choice(&[b, blank]);
+                        let token = pattern(p, "a*");
+                        p.seq(&[optional_b, token])
+                    };
+                    vec![("source", source), ("h", h)]
+                }),
+                Some("source"),
+            ),
+            // A hidden rule that is a repetition, which becomes its own repetition rule
+            (
+                grammar(|p| {
+                    let source = {
+                        let h = named(p, "_h");
+                        let end = leaf(p, "end");
+                        p.seq(&[h, end])
+                    };
+                    let token = pattern(p, "a?");
+                    vec![("source", source), ("_h", p.repeat(token))]
+                }),
+                Some("_h"),
+            ),
+            // A later step consumes input
+            (
+                grammar(|p| {
+                    let token = pattern(p, "a*");
+                    let b = leaf(p, "b");
+                    let content = p.seq(&[token, b]);
+                    vec![("source", p.repeat(content))]
+                }),
+                None,
+            ),
+            // Whether the external token consumes input is up to its scanner
+            (
+                grammar(|p| {
+                    let ext = named(p, "ext");
+                    let token = pattern(p, "a*");
+                    let content = p.seq(&[ext, token]);
+                    vec![("source", p.repeat(content))]
+                }),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                prepare_grammar(grammar, &mut Vec::new()).err(),
+                rejected_rule.map(|rule| PrepareGrammarError::ExpandRepeats(
+                    ExpandRepeatsError::EmptyString(rule.into())
+                ))
+            );
+        }
     }
 
     #[test]
@@ -911,7 +1075,7 @@ mod tests {
                     prepared.str_pool.resolve(variable.name),
                     variable.kind,
                     variable.implicit_precedence,
-                    variable.start_state,
+                    variable.start_state.index(),
                 )
             })
             .collect::<Vec<_>>();
@@ -976,7 +1140,7 @@ mod tests {
                     prepared.str_pool.resolve(variable.name),
                     variable.kind,
                     variable.implicit_precedence,
-                    variable.start_state,
+                    variable.start_state.index(),
                 )
             })
             .collect::<Vec<_>>();
@@ -1027,7 +1191,7 @@ mod tests {
                     prepared.str_pool.resolve(variable.name),
                     variable.kind,
                     variable.implicit_precedence,
-                    variable.start_state,
+                    variable.start_state.index(),
                 )
             })
             .collect::<Vec<_>>();
@@ -1114,7 +1278,7 @@ mod tests {
                     prepared.str_pool.resolve(variable.name),
                     variable.kind,
                     variable.implicit_precedence,
-                    variable.start_state,
+                    variable.start_state.index(),
                 )
             })
             .collect::<Vec<_>>();

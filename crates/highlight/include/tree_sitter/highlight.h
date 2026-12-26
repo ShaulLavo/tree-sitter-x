@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 #include <stdint.h>
-#include "tree_sitter/api.h"
+#include <tree_sitter/api.h>
 
 typedef enum {
   TSHighlightOk,
@@ -16,6 +16,7 @@ typedef enum {
   TSHighlightInvalidUtf8,
   TSHighlightInvalidRegex,
   TSHighlightInvalidQuery,
+  TSHighlightInvalidLanguageName,
 } TSHighlightError;
 
 typedef struct TSHighlighter TSHighlighter;
@@ -77,6 +78,8 @@ TSHighlightError ts_highlighter_highlight_utf16_le(
   const size_t *cancellation_flag
 );
 
+// Like `ts_highlighter_highlight`, but for UTF-16BE source code.
+// `source_code_len` is in bytes. The HTML output is UTF-8.
 TSHighlightError ts_highlighter_highlight_utf16_be(
   const TSHighlighter *self,
   const char *scope_name,
