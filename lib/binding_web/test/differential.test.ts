@@ -69,6 +69,28 @@ function rangeList(ranges: { startIndex: number; endIndex: number }[]) {
   return ranges.map((r) => `${r.startIndex}-${r.endIndex}`);
 }
 
+function checkAnalysis(source: string, a: ours.Query, b: ours.Query) {
+  expect(a.patternCount()).toBe(b.patternCount());
+  for (let i = 0; i < a.patternCount(); i++) {
+    expect(a.isPatternRooted(i)).toBe(b.isPatternRooted(i));
+    expect(a.isPatternNonLocal(i)).toBe(b.isPatternNonLocal(i));
+  }
+  // Check pattern boundaries, alternatives, capture names and quantifiers.
+  for (let index = 0; index < source.length; index++) {
+    if (!'([."@!?*+'.includes(source[index])) continue;
+    expect(a.isPatternGuaranteedAtStep(index)).toBe(b.isPatternGuaranteedAtStep(index));
+  }
+}
+
+function compareHighlightCaptures(a: ours.Query, b: ours.Query, tree: ours.Tree, reference: ours.Tree) {
+  expect(captureList(a.captures(tree.rootNode))).toEqual(captureList(b.captures(reference.rootNode)));
+  const spans = a.captureRanges(tree.rootNode).map(c =>
+    [c.patternIndex, c.name, c.startIndex, c.endIndex]);
+  const expected = b.matches(reference.rootNode).flatMap(m => m.captures.map(c =>
+    [m.patternIndex, c.name, c.node.startIndex, c.node.endIndex]));
+  expect(spans).toEqual(expected);
+}
+
 beforeAll(async () => {
   await ours.Parser.init();
   await upstream.Parser.init();
@@ -94,6 +116,10 @@ describe('differential against upstream web-tree-sitter', () => {
       const upstreamQuery = source && compile(() => new upstream.Query(upstreamLanguage, source));
       expect(typeof oursQuery).toBe(typeof upstreamQuery);
 
+      const queries = typeof oursQuery !== 'string' && oursQuery && typeof upstreamQuery !== 'string' && upstreamQuery
+        ? [oursQuery, upstreamQuery] as const : null;
+      if (queries && source) checkAnalysis(source, queries[0], queries[1]);
+
       const inputs = corpusInputs(grammarDir(repository));
       expect(inputs.length).toBeGreaterThan(0);
       let seed = 1;
@@ -103,9 +129,7 @@ describe('differential against upstream web-tree-sitter', () => {
         const a = oursParser.parse(input)!;
         const b = upstreamParser.parse(input)!;
         expect(a.rootNode.toString()).toBe(b.rootNode.toString());
-        if (oursQuery && typeof oursQuery !== 'string' && upstreamQuery && typeof upstreamQuery !== 'string') {
-          expect(captureList(oursQuery.captures(a.rootNode))).toEqual(captureList(upstreamQuery.captures(b.rootNode)));
-        }
+        if (queries) compareHighlightCaptures(queries[0], queries[1], a, b);
 
         // Seeded edits: incremental trees and changed ranges must agree too.
         let text = input;
@@ -144,6 +168,8 @@ describe('differential against upstream web-tree-sitter', () => {
         oldA.delete();
         oldB.delete();
       }
+      queries?.[0].delete();
+      queries?.[1].delete();
       oursParser.delete();
       upstreamParser.delete();
     });

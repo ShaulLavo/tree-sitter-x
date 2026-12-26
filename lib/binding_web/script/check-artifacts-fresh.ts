@@ -9,6 +9,7 @@ const inputFiles = [
   'bun.lock',
   'tsconfig.json',
   'lib/tree-sitter.c',
+  'lib/wasm-allocator.c',
   'lib/exports.txt',
   'lib/extra-exports.txt',
   'lib/wasm-memory.d.ts',

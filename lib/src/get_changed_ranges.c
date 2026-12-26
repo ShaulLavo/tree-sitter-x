@@ -254,6 +254,35 @@ static void iterator_ascend(Iterator *self) {
   self->cursor.stack.size--;
 }
 
+static bool iterator_parent_is_hidden_repeat(const Iterator *it) {
+  uint32_t index = it->cursor.stack.size - 2;
+  const TreeCursorEntry *parent = array_get(&it->cursor.stack, index);
+  if (!ts_subtree_is_repetition(*parent->subtree)) return false;
+  const Subtree *grandparent = array_get(&it->cursor.stack, index - 1)->subtree;
+  return !ts_language_alias_at(
+    it->language, grandparent->ptr->production_id, parent->structural_child_index
+  );
+}
+
+// The visible cursor walks through hidden list nodes. If both paths reach
+// the very same child slot, its immutable parent can be skipped as a unit.
+// Stop at visible or aliased boundaries and let the normal ascent account
+// for the last external token of the skipped subtree.
+static void iterator_skip_shared_repetitions(
+  Iterator *a, Iterator *b, const TSRangeArray *range_differences
+) {
+  if (range_differences->size || a->in_padding || b->in_padding) return;
+  while (a->cursor.stack.size > 2 && b->cursor.stack.size > 2) {
+    const TreeCursorEntry *left = array_back(&a->cursor.stack);
+    const TreeCursorEntry *right = array_back(&b->cursor.stack);
+    if (left->subtree != right->subtree || left->position.bytes != right->position.bytes) return;
+    if (!point_eq(left->position.extent, right->position.extent)) return;
+    if (!iterator_parent_is_hidden_repeat(a) || !iterator_parent_is_hidden_repeat(b)) return;
+    iterator_ascend(a);
+    iterator_ascend(b);
+  }
+}
+
 static bool iterator_descend(Iterator *self, uint32_t goal_position) {
   if (self->in_padding) return false;
 
@@ -489,6 +518,7 @@ uint32_t ts_subtree_get_changed_ranges(
       // If the subtrees are definitely identical, move to the end
       // of both subtrees.
       case IteratorMatches:
+        iterator_skip_shared_repetitions(&old_iter, &new_iter, included_range_differences);
         next_position = iterator_end_position(&old_iter);
         break;
 

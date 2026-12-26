@@ -62,7 +62,7 @@ describe('bounded predicate source reads', () => {
 });
 
 describe('query-local predicate text reuse', () => {
-  it.each(['matches', 'captures'] as const)('reads each node once during %s and releases the cache after the call', (method) => {
+  it.each(['matches', 'captures', 'captureRanges'] as const)('reads each node once during %s and releases the cache after the call', (method) => {
     const { tree, reads } = parse('let alpha = 123;');
     const predicates = query(`
       ((identifier) @equal (#eq? @equal "alpha"))

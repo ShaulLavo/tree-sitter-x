@@ -13,6 +13,7 @@
 #include "./language.h"
 #include "./point.h"
 #include "./query_capture_chunks.h"
+#include "./tree.h"
 #include "./tree_cursor.h"
 #include "./unicode.h"
 #include <wctype.h>
@@ -162,6 +163,7 @@ typedef struct {
   uint16_t step_index;
   uint16_t pattern_index;
   bool is_rooted;
+  uint16_t atom_count;
 } PatternEntry;
 
 typedef struct {
@@ -346,7 +348,14 @@ typedef struct {
  * to which reduce actions.
  */
 typedef struct {
-  TSStateId *contents;
+  uint32_t offset;
+  uint16_t count;
+  uint16_t capacity;
+} PredecessorList;
+
+typedef struct {
+  PredecessorList *lists;
+  Array(TSStateId) entries;
 } StatePredecessorMap;
 
 /*
@@ -370,6 +379,7 @@ struct TSQuery {
   const TSLanguage *language;
   uint32_t error_pattern_map_index;
   uint16_t wildcard_root_pattern_count;
+  bool needs_root_status;
 };
 
 /*
@@ -397,10 +407,13 @@ struct TSQueryCursor {
   uint32_t work_count;
   const uint32_t *chunk_predicate_mask;
   uint32_t chunk_predicate_mask_words;
+  TSQueryMatchWriter write_match;
+  void *write_payload;
   bool track_capture_chunks;
   bool has_included_range;
   bool has_containing_range;
   bool visible_intersects_valid;
+  bool whole_tree;
   bool on_visible_node;
   bool ascending;
   bool halted;
@@ -1167,41 +1180,40 @@ static inline StatePredecessorMap state_predecessor_map_new(
   const TSLanguage *language
 ) {
   return (StatePredecessorMap) {
-    .contents = ts_calloc(
-      (size_t)language->state_count * (MAX_STATE_PREDECESSOR_COUNT + 1),
-      sizeof(TSStateId)
-    ),
+    .lists = ts_calloc(language->state_count, sizeof(PredecessorList)),
   };
 }
 
 static inline void state_predecessor_map_delete(StatePredecessorMap *self) {
-  ts_free(self->contents);
+  ts_free(self->lists);
+  array_delete(&self->entries);
 }
 
+// Most states have only a handful of predecessors. Allocate their lists
+// from a shared buffer and grow geometrically up to the existing limit.
 static inline void state_predecessor_map_add(
-  StatePredecessorMap *self,
-  TSStateId state,
-  TSStateId predecessor
+  StatePredecessorMap *self, TSStateId state, TSStateId predecessor
 ) {
-  size_t index = (size_t)state * (MAX_STATE_PREDECESSOR_COUNT + 1);
-  TSStateId *count = &self->contents[index];
-  if (
-    *count == 0 ||
-    (*count < MAX_STATE_PREDECESSOR_COUNT && self->contents[index + *count] != predecessor)
-  ) {
-    (*count)++;
-    self->contents[index + *count] = predecessor;
+  PredecessorList *list = &self->lists[state];
+  if (list->count == MAX_STATE_PREDECESSOR_COUNT) return;
+  if (list->count && self->entries.contents[list->offset + list->count - 1] == predecessor) return;
+  if (list->count == list->capacity) {
+    list->capacity = list->count ? 2 * list->count : 2;
+    uint32_t start = self->entries.size;
+    array_grow_by(&self->entries, list->capacity);
+    TSStateId *data = self->entries.contents;
+    memcpy(data + start, data + list->offset, list->count * sizeof(TSStateId));
+    list->offset = start;
   }
+  self->entries.contents[list->offset + list->count++] = predecessor;
 }
 
 static inline const TSStateId *state_predecessor_map_get(
-  const StatePredecessorMap *self,
-  TSStateId state,
-  uint32_t *count
+  const StatePredecessorMap *self, TSStateId state, uint32_t *count
 ) {
-  size_t index = (size_t)state * (MAX_STATE_PREDECESSOR_COUNT + 1);
-  *count = self->contents[index];
-  return &self->contents[index + 1];
+  const PredecessorList *list = &self->lists[state];
+  *count = list->count;
+  return list->count ? self->entries.contents + list->offset : NULL;
 }
 
 /****************
@@ -1327,21 +1339,6 @@ static inline uint32_t analysis_state__hash(const AnalysisState *self) {
   return h ^ (h >> 16);
 }
 
-static inline bool analysis_state__equal(const AnalysisState *a, const AnalysisState *b) {
-  if (a->depth != b->depth || a->step_index != b->step_index) return false;
-  for (uint32_t i = 0; i < a->depth; i++) {
-    AnalysisStateEntry s1 = a->stack[i];
-    AnalysisStateEntry s2 = b->stack[i];
-    if (
-      s1.child_index != s2.child_index ||
-      s1.parent_symbol != s2.parent_symbol ||
-      s1.parse_state != s2.parse_state ||
-      s1.field_id != s2.field_id
-    ) return false;
-  }
-  return true;
-}
-
 static inline void analysis_state_hash_set__clear(AnalysisStateHashSet *self) {
   if (self->count > 0 && self->slots) {
     memset(self->slots, 0, self->capacity * sizeof(AnalysisState *));
@@ -1372,48 +1369,28 @@ static void analysis_state_hash_set__grow(AnalysisStateHashSet *self) {
   self->capacity = new_cap;
 }
 
-static inline bool analysis_state_hash_set__contains(
-  const AnalysisStateHashSet *self,
-  const AnalysisState *item
-) {
-  if (self->count == 0) return false;
-  uint32_t mask = self->capacity - 1;
-  uint32_t slot = analysis_state__hash(item) & mask;
-  while (self->slots[slot]) {
-    if (analysis_state__equal(self->slots[slot], item)) return true;
-    slot = (slot + 1) & mask;
-  }
-  return false;
-}
-
-static inline void analysis_state_hash_set__insert(
-  AnalysisStateHashSet *self,
-  AnalysisState *item
-) {
-  if (self->count * 2 >= self->capacity) {
-    analysis_state_hash_set__grow(self);
-  }
-  uint32_t mask = self->capacity - 1;
-  uint32_t slot = analysis_state__hash(item) & mask;
-  while (self->slots[slot]) slot = (slot + 1) & mask;
-  self->slots[slot] = item;
-  self->count++;
-}
-
+// Keep the vacant slot from the duplicate check so insertion does not
+// repeat the hash and probe sequence.
 static inline void analysis_state_set__insert_sorted_hashed(
   AnalysisStateSet *self,
   AnalysisStateHashSet *hash_set,
   AnalysisStateSet *pool,
-  AnalysisState *borrowed_item
+  AnalysisState *item
 ) {
-  if (analysis_state_hash_set__contains(hash_set, borrowed_item)) return;
-  uint32_t index, exists;
-  array_search_sorted_with(self, analysis_state__compare, &borrowed_item, &index, &exists);
-  if (!exists) {
-    AnalysisState *new_item = analysis_state_pool__clone_or_reuse(pool, borrowed_item);
-    array_insert(self, index, new_item);
-    analysis_state_hash_set__insert(hash_set, new_item);
+  if (hash_set->count * 2 >= hash_set->capacity) analysis_state_hash_set__grow(hash_set);
+  uint32_t mask = hash_set->capacity - 1;
+  uint32_t slot = analysis_state__hash(item) & mask;
+  while (hash_set->slots[slot]) {
+    if (!analysis_state__compare(&hash_set->slots[slot], &item)) return;
+    slot = (slot + 1) & mask;
   }
+  uint32_t index, exists;
+  array_search_sorted_with(self, analysis_state__compare, &item, &index, &exists);
+  if (exists) return;
+  AnalysisState *copy = analysis_state_pool__clone_or_reuse(pool, item);
+  array_insert(self, index, copy);
+  hash_set->slots[slot] = copy;
+  hash_set->count++;
 }
 
 static inline QueryAnalysis query_analysis__new(void) {
@@ -1542,6 +1519,28 @@ static inline void ts_query__pattern_map_insert(
   array_insert(&self->pattern_map, index, new_entry);
 }
 
+// A symbol whose patterns all finish at the current node does not need
+// in-progress states, alternative tracking or the longest-match pass.
+static uint16_t ts_query__atom_count(const TSQuery *self, uint32_t index, TSSymbol symbol) {
+  uint32_t first = index;
+  uint32_t previous = UINT32_MAX;
+  for (; index < self->pattern_map.size; index++) {
+    const PatternEntry *pattern = array_get(&self->pattern_map, index);
+    const QueryStep *step = array_get(&self->steps, pattern->step_index);
+    if (step->symbol != symbol) break;
+    if (previous == pattern->pattern_index || step->is_missing || step->negated_field_list_id) return 0;
+    if (step->depth || step->field || step->supertype_symbol || step->is_last_child) return 0;
+    if (step->capture_ids[1] != NONE) return 0;
+    const QueryStep *next = step + 1;
+    if (next->is_dead_end && next->alternative_index != NONE) {
+      next = array_get(&self->steps, next->alternative_index);
+    }
+    if (next->depth != PATTERN_DONE_MARKER) return 0;
+    previous = pattern->pattern_index;
+  }
+  return index - first <= UINT16_MAX ? (uint16_t)(index - first) : 0;
+}
+
 static void ts_query__build_symbol_pattern_map(TSQuery *self) {
   uint32_t symbol_count = ts_language_symbol_count(self->language);
   array_clear(&self->symbol_pattern_map);
@@ -1550,14 +1549,20 @@ static void ts_query__build_symbol_pattern_map(TSQuery *self) {
     memset(self->symbol_pattern_map.contents, 0xff, symbol_count * sizeof(uint32_t));
   }
   self->error_pattern_map_index = UINT32_MAX;
+  self->needs_root_status = self->wildcard_root_pattern_count != 0;
 
   for (uint32_t i = self->wildcard_root_pattern_count; i < self->pattern_map.size; i++) {
     PatternEntry *entry = array_get(&self->pattern_map, i);
-    TSSymbol symbol = array_get(&self->steps, entry->step_index)->symbol;
+    const QueryStep *step = array_get(&self->steps, entry->step_index);
+    if (!entry->is_rooted || step->depth || step->field || step->supertype_symbol || step->is_last_child) {
+      self->needs_root_status = true;
+    }
+    TSSymbol symbol = step->symbol;
     if (symbol == ts_builtin_sym_error && self->error_pattern_map_index == UINT32_MAX) {
       self->error_pattern_map_index = i;
     } else if (symbol < symbol_count && self->symbol_pattern_map.contents[symbol] == UINT32_MAX) {
       self->symbol_pattern_map.contents[symbol] = i;
+      entry->atom_count = ts_query__atom_count(self, i, symbol);
     }
   }
 }
@@ -1567,9 +1572,9 @@ static inline bool ts_query__pattern_map_lookup(
   TSSymbol needle,
   uint32_t *result
 ) {
-  uint32_t index = needle == ts_builtin_sym_error
-    ? self->error_pattern_map_index
-    : (needle < self->symbol_pattern_map.size ? self->symbol_pattern_map.contents[needle] : UINT32_MAX);
+  uint32_t index = UINT32_MAX;
+  if (needle == ts_builtin_sym_error) index = self->error_pattern_map_index;
+  else if (needle < self->symbol_pattern_map.size) index = self->symbol_pattern_map.contents[needle];
   if (index == UINT32_MAX) return false;
   *result = index;
   return true;
@@ -1577,6 +1582,12 @@ static inline bool ts_query__pattern_map_lookup(
 
 static inline uint32_t analysis_subgraph_node__key(TSStateId state, uint32_t child_index) {
   return (((uint32_t)state << 7) | child_index) + 1;
+}
+
+// Adjacent states have keys 128 apart when their child indices match.
+// Mix the state into the low bits before indexing a power-of-two table.
+static inline uint32_t analysis_subgraph_node__slot(uint32_t key, uint32_t mask) {
+  return ((key ^ (key >> 7)) * 2654435761u) & mask;
 }
 
 static void analysis_subgraph__index_by_symbol(
@@ -1625,7 +1636,7 @@ static void analysis_subgraph__build_lookup(
     uint32_t key = analysis_subgraph_node__key(n->state, n->child_index);
     if (key == prev_key) continue;
     prev_key = key;
-    uint32_t slot = (key * 2654435761u) & mask;
+    uint32_t slot = analysis_subgraph_node__slot(key, mask);
     while (lookup[slot].key != 0) slot = (slot + 1) & mask;
     lookup[slot].key = key;
     lookup[slot].node_index = j;
@@ -1651,7 +1662,7 @@ static inline bool analysis_subgraph__find_nodes(
   }
   uint32_t key = analysis_subgraph_node__key(state, child_index);
   uint32_t mask = subgraph->node_lookup_mask;
-  uint32_t slot = (key * 2654435761u) & mask;
+  uint32_t slot = analysis_subgraph_node__slot(key, mask);
   const SubgraphNodeSlot *lookup = subgraph->node_lookup;
   while (lookup[slot].key != 0 && lookup[slot].key != key) {
     slot = (slot + 1) & mask;
@@ -2018,6 +2029,23 @@ static void ts_query__advance_analysis_state(
   }
 }
 
+// For one parent we need a successful path and every child step where a
+// match can fail. Once the sorted, unique failure indices cover all child
+// steps, further paths cannot change either answer. A first_child of zero
+// denotes a rootless pattern, which needs the full set of possible parents.
+static bool ts_query__analysis_complete(
+  const TSQuery *self, const QueryAnalysis *analysis, uint32_t first_child
+) {
+  if (!first_child) return false;
+  if (analysis->did_abort) return true;
+  if (!analysis->finished_parent_symbols.size || !analysis->final_step_indices.size) return false;
+  if (*array_front(&analysis->final_step_indices) != first_child) return false;
+  uint32_t end = first_child + analysis->final_step_indices.size;
+  if (*array_back(&analysis->final_step_indices) != end - 1 || end >= self->steps.size) return false;
+  uint16_t depth = array_get(&self->steps, end)->depth;
+  return depth == PATTERN_DONE_MARKER || depth <= array_get(&self->steps, first_child - 1)->depth;
+}
+
 // Walk the subgraph for this non-terminal, tracking all of the possible
 // sequences of progress within the pattern.
 static void ts_query__perform_analysis(
@@ -2026,7 +2054,8 @@ static void ts_query__perform_analysis(
   const uint32_t *subgraph_indices,
   uint32_t total_symbol_count,
   const AnalysisTransitionTable *transition_table,
-  QueryAnalysis *analysis
+  QueryAnalysis *analysis,
+  uint32_t first_child
 ) {
   uint32_t recursion_depth_limit = 0;
   uint32_t prev_final_step_count = 0;
@@ -2146,6 +2175,7 @@ static void ts_query__perform_analysis(
       );
     }
 
+    if (ts_query__analysis_complete(self, analysis, first_child)) return;
     AnalysisStateSet _states = analysis->states;
     analysis->states = analysis->next_states;
     analysis->next_states = _states;
@@ -2189,6 +2219,21 @@ static void ts_query__dump_steps(const TSQuery *self, const char *label) {
   }
 }
 #endif
+
+// Reductions have no transition for a specific lookahead. A group of
+// terminals with the same reduction contributes a single end state.
+static inline bool analysis_next_lookahead(
+  LookaheadIterator *lookahead, const TSParseAction **previous
+) {
+  while (ts_lookahead_iterator__next(lookahead)) {
+    if (lookahead->action_count != 1 || lookahead->actions->type != TSParseActionTypeReduce) return true;
+    if (lookahead->is_small_state) lookahead->data = lookahead->group_end - 1;
+    if (*previous == lookahead->actions) continue;
+    *previous = lookahead->actions;
+    return true;
+  }
+  return false;
+}
 
 static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
   Array(uint16_t) non_rooted_pattern_start_steps = array_new();
@@ -2276,6 +2321,10 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
     }
   }
 
+  // A query with no parent or rootless steps has no grammar paths to
+  // analyze. Its root steps already start indefinite.
+  if (!parent_step_indices.size && !non_rooted_pattern_start_steps.size) goto supertype_cleanup;
+
   // For every parent symbol in the query, initialize an 'analysis subgraph'.
   // This subgraph lists all of the states in the parse table that are directly
   // involved in building subtrees for this symbol.
@@ -2321,7 +2370,8 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
   for (TSStateId state = 1; state < state_count; state++) {
     transition_table.offsets[state] = transition_table.transitions.size;
     LookaheadIterator lookahead_iterator = ts_language_lookaheads(self->language, state);
-    while (ts_lookahead_iterator__next(&lookahead_iterator)) {
+    const TSParseAction *previous_reduce = NULL;
+    while (analysis_next_lookahead(&lookahead_iterator, &previous_reduce)) {
       analysis_transition_table__record_lookahead(&transition_table, state, &lookahead_iterator);
       if (lookahead_iterator.action_count) {
         for (uint32_t i = 0; i < lookahead_iterator.action_count; i++) {
@@ -2515,7 +2565,8 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
       subgraph_indices,
       total_symbol_count,
       &transition_table,
-      &analysis
+      &analysis,
+      parent_step_index + 1
     );
 
     // If this pattern could not be fully analyzed, then every step should
@@ -2694,7 +2745,8 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
       subgraph_indices,
       total_symbol_count,
       &transition_table,
-      &analysis
+      &analysis,
+      0
     );
 
     if (analysis.finished_parent_symbols.size > 0) {
@@ -3815,6 +3867,7 @@ TSQuery *ts_query_copy(const TSQuery *self) {
     .language = ts_language_copy(self->language),
     .error_pattern_map_index = self->error_pattern_map_index,
     .wildcard_root_pattern_count = self->wildcard_root_pattern_count,
+    .needs_root_status = self->needs_root_status,
   };
 
   array_assign(&copy->steps, &self->steps);
@@ -4071,6 +4124,18 @@ static inline bool ts_range_is_unbounded(const TSRange *range) {
   );
 }
 
+// A freshly parsed, unshifted root with the default included range has
+// finite positions throughout. Edited trees, shifted roots and disjoint
+// input ranges still require per-node boundary checks.
+static bool ts_query_cursor__covers_tree(const TSQueryCursor *self, TSNode node) {
+  if (self->has_included_range || self->has_containing_range || !node.tree) return false;
+  if (node.id != &node.tree->root || ts_node_has_changes(node)) return false;
+  if (node.tree->included_range_count != 1 || !ts_range_is_unbounded(node.tree->included_ranges)) return false;
+  Length start = ts_subtree_padding(node.tree->root);
+  return ts_node_start_byte(node) == start.bytes && point_eq(ts_node_start_point(node), start.extent) &&
+    ts_node_end_byte(node) != UINT32_MAX;
+}
+
 void ts_query_cursor_exec(
   TSQueryCursor *self,
   const TSQuery *query,
@@ -4109,13 +4174,16 @@ void ts_query_cursor_exec(
   capture_list_pool_reset(&self->capture_list_pool);
   self->on_visible_node = true;
   self->visible_intersects_mask = 0;
-  self->visible_intersects_valid = !self->has_included_range;
+  self->whole_tree = ts_query_cursor__covers_tree(self, node);
+  self->visible_intersects_valid = !self->whole_tree;
   self->next_state_id = 0;
   self->next_finished_state_id = 0;
   self->depth = 0;
   self->ascending = false;
   self->halted = false;
   self->query = query;
+  self->write_match = NULL;
+  self->write_payload = NULL;
   self->did_exceed_match_limit = false;
   self->work_count = 0;
   self->query_options = NULL;
@@ -4181,7 +4249,8 @@ bool ts_query_cursor_set_byte_range(
   self->included_range.start_byte = start_byte;
   self->included_range.end_byte = end_byte;
   self->has_included_range = !ts_range_is_unbounded(&self->included_range);
-  if (self->has_included_range) self->visible_intersects_valid = false;
+  self->visible_intersects_valid = false;
+  self->whole_tree = false;
   return true;
 }
 
@@ -4199,7 +4268,8 @@ bool ts_query_cursor_set_point_range(
   self->included_range.start_point = start_point;
   self->included_range.end_point = end_point;
   self->has_included_range = !ts_range_is_unbounded(&self->included_range);
-  if (self->has_included_range) self->visible_intersects_valid = false;
+  self->visible_intersects_valid = false;
+  self->whole_tree = false;
   return true;
 }
 
@@ -4217,6 +4287,7 @@ bool ts_query_cursor_set_containing_byte_range(
   self->containing_range.start_byte = start_byte;
   self->containing_range.end_byte = end_byte;
   self->has_containing_range = !ts_range_is_unbounded(&self->containing_range);
+  self->whole_tree = false;
   return true;
 }
 
@@ -4234,6 +4305,7 @@ bool ts_query_cursor_set_containing_point_range(
   self->containing_range.start_point = start_point;
   self->containing_range.end_point = end_point;
   self->has_containing_range = !ts_range_is_unbounded(&self->containing_range);
+  self->whole_tree = false;
   return true;
 }
 
@@ -4689,7 +4761,16 @@ static inline bool ts_node_intersects_unbounded(TSNode node) {
   return true;
 }
 
-static inline bool ts_query_cursor__unbounded_parent_intersects(
+static inline TSRange ts_query_cursor__node_range(TSNode node) {
+  return (TSRange) {
+    .start_point = ts_node_start_point(node),
+    .end_point = ts_node_end_point(node),
+    .start_byte = ts_node_start_byte(node),
+    .end_byte = ts_node_end_byte(node),
+  };
+}
+
+static inline bool ts_query_cursor__parent_intersects(
   TSQueryCursor *self,
   QueryCursorRangeCheck *check
 ) {
@@ -4700,10 +4781,12 @@ static inline bool ts_query_cursor__unbounded_parent_intersects(
   }
   check->parent_node = ts_tree_cursor_parent_node(&self->cursor);
   check->has_parent_node = true;
-  return ts_node_is_null(check->parent_node) || ts_node_intersects_unbounded(check->parent_node);
+  if (ts_node_is_null(check->parent_node)) return true;
+  TSRange range = ts_query_cursor__node_range(check->parent_node);
+  return range_intersects(&range, &self->included_range);
 }
 
-static inline void ts_query_cursor__record_unbounded_intersects(
+static inline void ts_query_cursor__record_intersects(
   TSQueryCursor *self,
   bool self_intersects
 ) {
@@ -4726,55 +4809,91 @@ static inline QueryCursorRangeCheck ts_query_cursor__check_ranges(
     .node_intersects_containing_range = true,
     .node_within_containing_range = true,
   };
+  if (self->whole_tree) return check;
+  // Parent intersection is independent of the child. Cache it for bounded
+  // queries too, and invalidate the mask if the caller changes the range
+  // in the middle of a traversal.
+  check.parent_intersects_range = ts_query_cursor__parent_intersects(self, &check);
+  bool intersects;
   if (!self->has_included_range && !self->has_containing_range) {
-    bool self_intersects = ts_node_intersects_unbounded(node);
-    check.parent_intersects_range = ts_query_cursor__unbounded_parent_intersects(self, &check);
-    ts_query_cursor__record_unbounded_intersects(self, self_intersects);
-    check.node_intersects_range = check.parent_intersects_range && self_intersects;
-    check.node_intersects_containing_range = self_intersects;
-    return check;
-  }
-
-  TSRange node_range = (TSRange) {
-    .start_point = ts_node_start_point(node),
-    .end_point = ts_node_end_point(node),
-    .start_byte = ts_node_start_byte(node),
-    .end_byte = ts_node_end_byte(node),
-  };
-  if (self->has_included_range) {
-    check.parent_node = ts_tree_cursor_parent_node(&self->cursor);
-    check.has_parent_node = true;
-    check.parent_intersects_range =
-      ts_node_is_null(check.parent_node) ||
-      range_intersects(&(TSRange) {
-        .start_point = ts_node_start_point(check.parent_node),
-        .end_point = ts_node_end_point(check.parent_node),
-        .start_byte = ts_node_start_byte(check.parent_node),
-        .end_byte = ts_node_end_byte(check.parent_node),
-      }, &self->included_range);
-    check.node_intersects_range =
-      check.parent_intersects_range && range_intersects(&node_range, &self->included_range);
+    intersects = ts_node_intersects_unbounded(node);
+    check.node_intersects_containing_range = intersects;
   } else {
-    bool self_intersects = ts_node_intersects_unbounded(node);
-    check.parent_intersects_range = ts_query_cursor__unbounded_parent_intersects(self, &check);
-    ts_query_cursor__record_unbounded_intersects(self, self_intersects);
-    check.node_intersects_range = check.parent_intersects_range && self_intersects;
+    TSRange range = ts_query_cursor__node_range(node);
+    intersects = range_intersects(&range, &self->included_range);
+    check.node_intersects_containing_range = range_intersects(&range, &self->containing_range);
+    check.node_within_containing_range = range_within(&range, &self->containing_range);
   }
-  if (self->has_containing_range) {
-    check.node_intersects_containing_range =
-      range_intersects(&node_range, &self->containing_range);
-    check.node_within_containing_range =
-      range_within(&node_range, &self->containing_range);
-  } else {
-    check.node_intersects_containing_range = ts_node_intersects_unbounded(node);
-  }
+  ts_query_cursor__record_intersects(self, intersects);
+  check.node_intersects_range = check.parent_intersects_range && intersects;
   return check;
 }
 
+// Single-node patterns cannot fork. With no earlier captures waiting in
+// the heap their match order and capture order are both pattern order.
+static void ts_query_cursor__write_atoms(
+  TSQueryCursor *self, TSNode node, const PatternEntry *patterns
+) {
+  TSQueryCapture capture = {.node = node};
+  TSQueryMatch match = {.captures = &capture};
+  for (uint32_t i = 0; i < patterns->atom_count; i++) {
+    const PatternEntry *entry = &patterns[i];
+    const QueryStep *step = array_get(&self->query->steps, entry->step_index);
+    capture.index = step->capture_ids[0];
+    match.pattern_index = entry->pattern_index;
+    match.id = self->next_state_id++;
+    match.capture_count = capture.index != NONE;
+    self->write_match(self->write_payload, &match);
+  }
+}
+
+static inline const PatternEntry *ts_query_cursor__atoms(const TSQueryCursor *self, uint32_t index) {
+  const PatternEntry *patterns = array_get(&self->query->pattern_map, index);
+  if (!patterns->atom_count || self->query->needs_root_status ||
+      self->depth > UINT16_MAX || self->depth > self->max_start_depth ||
+      self->capture_list_pool.max_capture_list_count != UINT32_MAX) return NULL;
+  // Older states finish first. A sibling pattern at the same depth could
+  // interleave with this group and must go through the normal state list.
+  if (self->states.size && array_back(&self->states)->start_depth >= self->depth) return NULL;
+  return patterns;
+}
+
+static inline bool ts_query_cursor__finish_atoms(
+  TSQueryCursor *self, TSNode node, const PatternEntry *patterns, bool ordered_captures
+) {
+  if (!patterns) return false;
+  bool can_stream = self->write_match && !self->finished_states.size;
+  if (ordered_captures && can_stream) {
+    // A pending match can emit an earlier capture. Zero-width nodes also
+    // require the capture iterator's stricter range-start check.
+    can_stream = !self->states.size && ts_node_start_byte(node) != ts_node_end_byte(node);
+  }
+  if (can_stream) {
+    ts_query_cursor__write_atoms(self, node, patterns);
+    return false;
+  }
+  for (uint32_t i = 0; i < patterns->atom_count; i++) {
+    const PatternEntry *entry = &patterns[i];
+    QueryState state = {
+      .id = UINT32_MAX,
+      .pattern_index = entry->pattern_index,
+      .step_index = entry->step_index + 1,
+      .start_depth = (uint16_t)self->depth,
+      .capture_list_id = CAPTURE_LIST_NONE,
+    };
+    QueryStep *step = array_get(&self->query->steps, entry->step_index);
+    if (step->capture_ids[0] != NONE) ts_query_cursor__capture(self, &state, step, node);
+    ts_query_cursor__push_finished_state(self, &state);
+  }
+  return true;
+}
+
 static inline bool ts_query_cursor__should_process_visible_node(
-  const TSQueryCursor *self,
+  TSQueryCursor *self,
   TSNode node,
   bool node_within_containing_range,
+  bool intersects,
+  const PatternEntry **atoms,
   TSSymbol *symbol_out,
   uint32_t *pattern_map_index_out,
   bool *has_symbol_patterns_out,
@@ -4786,6 +4905,10 @@ static inline bool ts_query_cursor__should_process_visible_node(
   uint32_t pattern_map_index = 0;
   bool has_symbol_patterns = ts_query__pattern_map_lookup(self->query, symbol, &pattern_map_index);
   bool has_wildcard_patterns = !node_is_error && self->query->wildcard_root_pattern_count > 0;
+  if (intersects && has_symbol_patterns) {
+    *atoms = ts_query_cursor__atoms(self, pattern_map_index);
+    if (*atoms) has_symbol_patterns = false;
+  }
   if (self->states.size == 0 && !has_symbol_patterns && !has_wildcard_patterns) return false;
   *symbol_out = symbol;
   *pattern_map_index_out = pattern_map_index;
@@ -4799,6 +4922,7 @@ static inline bool ts_query_cursor__parent_is_error(
   TSNode parent_node,
   bool has_parent_node
 ) {
+  if (!self->query->needs_root_status) return false;
   if (!has_parent_node) {
     parent_node = ts_tree_cursor_parent_node(&self->cursor);
   }
@@ -4806,6 +4930,25 @@ static inline bool ts_query_cursor__parent_is_error(
     !ts_node_is_null(parent_node) &&
     ts_node_symbol(parent_node) == ts_builtin_sym_error
   );
+}
+
+// Rooted patterns start with an immediate match. Without a field, a
+// supertype or an end anchor, their first step never needs sibling facts.
+static inline void ts_query_cursor__status(
+  const TSQueryCursor *self,
+  TSFieldId *field,
+  bool *later,
+  bool *later_named,
+  bool *same_field,
+  TSSymbol *supertypes,
+  uint32_t *count
+) {
+  if (self->states.size || self->query->needs_root_status) {
+    ts_tree_cursor_current_status(&self->cursor, field, later, later_named, same_field, supertypes, count);
+    return;
+  }
+  *later = *later_named = *same_field = false;
+  *count = 0;
 }
 
 // Walk the tree, processing patterns until at least one pattern finishes,
@@ -4926,7 +5069,8 @@ static inline bool ts_query_cursor__advance(
 
     // Enter a new node.
     else {
-      TSNode node = ts_tree_cursor_current_node(&self->cursor);
+      TSNode node = self->whole_tree && !self->on_visible_node
+        ? (TSNode) {0} : ts_tree_cursor_current_node(&self->cursor);
       QueryCursorRangeCheck range_check = ts_query_cursor__check_ranges(self, node);
       TSNode parent_node = range_check.parent_node;
       bool has_parent_node = range_check.has_parent_node;
@@ -4939,10 +5083,13 @@ static inline bool ts_query_cursor__advance(
       uint32_t pattern_map_index = 0;
       bool has_symbol_patterns = false;
       bool has_wildcard_patterns = false;
+      const PatternEntry *atoms = NULL;
       if (ts_query_cursor__should_process_visible_node(
         self,
         node,
         node_within_containing_range,
+        node_intersects_range,
+        &atoms,
         &symbol,
         &pattern_map_index,
         &has_symbol_patterns,
@@ -4957,8 +5104,8 @@ static inline bool ts_query_cursor__advance(
         TSFieldId field_id = 0;
         TSSymbol supertypes[8] = {0};
         uint32_t supertype_count = 8;
-        ts_tree_cursor_current_status(
-          &self->cursor,
+        ts_query_cursor__status(
+          self,
           &field_id,
           &has_later_siblings,
           &has_later_named_siblings,
@@ -5408,7 +5555,9 @@ static inline bool ts_query_cursor__advance(
         }
       }
 
-      if (node_intersects_containing_range && ts_query_cursor__should_descend(self, node_intersects_range)) {
+      did_match |= ts_query_cursor__finish_atoms(self, node, atoms, stop_on_definite_step);
+      if (node_intersects_containing_range && ts_subtree_visible_child_count(ts_tree_cursor_current_subtree(&self->cursor)) &&
+          ts_query_cursor__should_descend(self, node_intersects_range)) {
         switch (ts_tree_cursor_goto_first_child_internal(&self->cursor)) {
           case TreeCursorStepVisible:
             self->depth++;
@@ -5469,6 +5618,13 @@ bool ts_query_cursor_next_match(
     array_erase(&self->finished_states, state_index);
   }
   return true;
+}
+
+void ts_query_cursor_set_match_writer(
+  TSQueryCursor *self, TSQueryMatchWriter write, void *payload
+) {
+  self->write_match = write;
+  self->write_payload = payload;
 }
 
 void ts_query_cursor_remove_match(
@@ -5618,7 +5774,10 @@ static bool ts_query_cursor__next_capture(
       match->captures = captures->contents;
       match->capture_count = captures->size;
       *capture_index = state->consumed_capture_count;
-      if (capture_list_id_out) *capture_list_id_out = state->capture_list_id;
+      // A finished single capture carries its entire predicate input.
+      // Only multi-capture matches and live prefixes need a chunk chain.
+      bool needs_list = captures->size != 1 || state != first_finished_state;
+      if (capture_list_id_out && needs_list) *capture_list_id_out = state->capture_list_id;
       state->consumed_capture_count++;
       // If this state is in the finished_states heap, its sort key has changed
       // (next capture is now later in the document). Restore heap order.
@@ -5663,18 +5822,15 @@ bool ts_query_cursor_next_capture_chunked(
   TSQueryCursor *self,
   TSQueryMatch *match,
   uint32_t *capture_index,
-  uint32_t *chunk_id,
-  bool *has_predicates
+  uint32_t *chunk_id
 ) {
   uint32_t capture_list_id = CAPTURE_LIST_NONE;
   if (!ts_query_cursor__next_capture(self, match, capture_index, &capture_list_id)) {
     return false;
   }
-  bool predicates =
-    self->track_capture_chunks &&
+  bool needs_chunk = capture_list_id != CAPTURE_LIST_NONE && self->track_capture_chunks &&
     ts_query_cursor__pattern_has_predicates(self, match->pattern_index);
-  *has_predicates = predicates;
-  *chunk_id = predicates
+  *chunk_id = needs_chunk
     ? capture_list_pool_freeze_chunk(&self->capture_list_pool, capture_list_id)
     : 0;
   return true;

@@ -156,8 +156,7 @@ export class Node {
 
   /** Get the byte index where this node ends. */
   get endIndex(): number {
-    marshalNode(this);
-    return C._ts_node_end_index_wasm(this.tree[0]);
+    return C._ts_node_end_index_at_wasm(this.tree[0], this.id, this.startIndex);
   }
 
   /** Get the position where this node ends. */

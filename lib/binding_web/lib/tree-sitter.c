@@ -1055,6 +1055,13 @@ uint32_t ts_node_end_index_wasm(const TSTree *tree) {
   return byte_to_code_unit(ts_node_end_byte(node));
 }
 
+// End offsets depend only on the subtree and its start. Pass both values
+// directly so reading a range does not require a transfer-buffer round trip.
+uint32_t ts_node_end_index_at_wasm(const TSTree *tree, const void *id, uint32_t start) {
+  TSNode node = {.tree = tree, .id = id, .context = {code_unit_to_byte(start)}};
+  return byte_to_code_unit(ts_node_end_byte(node));
+}
+
 char *ts_node_to_string_wasm(const TSTree *tree) {
   TSNode node = unmarshal_node(tree);
   return ts_node_string(node);
@@ -1328,6 +1335,59 @@ static void marshal_match_capture(
   out[5] = (const void *)byte_to_code_unit(start_point.column);
 }
 
+typedef Array(const void *) CapturePacketBuffer;
+
+// Every word of a packet is written below. Avoid clearing it first.
+static uint32_t append_packet(CapturePacketBuffer *buffer, uint32_t words) {
+  uint32_t index = buffer->size;
+  buffer->contents = _array__grow(
+    buffer->contents, index, &buffer->capacity, words, array_elem_size(buffer)
+  );
+  buffer->size += words;
+  return index;
+}
+
+// Single-capture matches without predicates only need a name and a span.
+// The upper half of a normal packet header is always zero (pattern_index
+// is uint16_t), so capture_id + 1 can be stored there without ambiguity.
+static bool marshal_single_range(
+  CapturePacketBuffer *result, const TSQueryMatch *match, const TSQuery *query
+) {
+  if (match->capture_count != 1 || match->captures[0].index >= UINT16_MAX) return false;
+  uint32_t predicates;
+  ts_query_predicates_for_pattern(query, match->pattern_index, &predicates);
+  if (predicates) return false;
+  const TSQueryCapture *capture = match->captures;
+  uint32_t tag = ((capture->index + 1) << 16) | match->pattern_index;
+  uint32_t at = append_packet(result, 3);
+  result->contents[at] = (const void *)tag;
+  result->contents[at + 1] = (const void *)byte_to_code_unit(ts_node_start_byte(capture->node));
+  result->contents[at + 2] = (const void *)byte_to_code_unit(ts_node_end_byte(capture->node));
+  return true;
+}
+
+typedef struct {
+  CapturePacketBuffer buffer;
+  const TSQuery *query;
+  uint32_t count;
+  bool ranges;
+} MatchWriter;
+
+static void write_match(void *payload, const TSQueryMatch *match) {
+  MatchWriter *writer = payload;
+  writer->count++;
+  CapturePacketBuffer *result = &writer->buffer;
+  if (writer->ranges && marshal_single_range(result, match, writer->query)) return;
+  uint32_t capture_size = writer->ranges ? SIZE_OF_CAPTURE_RANGE : SIZE_OF_CAPTURE;
+  uint32_t index = append_packet(result, 2 + (capture_size * match->capture_count));
+  result->contents[index++] = (const void *)(uint32_t)match->pattern_index;
+  result->contents[index++] = (const void *)(uint32_t)match->capture_count;
+  for (unsigned i = 0; i < match->capture_count; i++) {
+    marshal_match_capture(result->contents + index, &match->captures[i], writer->ranges);
+    index += capture_size;
+  }
+}
+
 // Runs the query and returns one packet per match. A nonzero
 // TRANSFER_BUFFER[SIZE_OF_NODE + 1] selects capture ranges instead of nodes.
 void ts_query_matches_wasm(
@@ -1349,7 +1409,6 @@ void ts_query_matches_wasm(
   uint32_t max_start_depth
 ) {
   bool capture_ranges = TRANSFER_BUFFER[SIZE_OF_NODE + 1] != NULL;
-  uint32_t capture_size = capture_ranges ? SIZE_OF_CAPTURE_RANGE : SIZE_OF_CAPTURE;
 
   exec_query_cursor(
     self, tree,
@@ -1358,27 +1417,15 @@ void ts_query_matches_wasm(
     start_containing_index, end_containing_index, match_limit, max_start_depth
   );
 
-  uint32_t index = 0;
-  uint32_t match_count = 0;
-  Array(const void *) result = array_new();
-
+  MatchWriter writer = {.query = self, .ranges = capture_ranges};
+  ts_query_cursor_set_match_writer(scratch_query_cursor, write_match, &writer);
   TSQueryMatch match;
-  while (ts_query_cursor_next_match(scratch_query_cursor, &match)) {
-    match_count++;
-    array_grow_by(&result, 2 + (capture_size * match.capture_count));
-    result.contents[index++] = (const void *)(uint32_t)match.pattern_index;
-    result.contents[index++] = (const void *)(uint32_t)match.capture_count;
-    for (unsigned i = 0; i < match.capture_count; i++) {
-      marshal_match_capture(result.contents + index, &match.captures[i], capture_ranges);
-      index += capture_size;
-    }
-  }
-
-  bool did_exceed_match_limit =
-    ts_query_cursor_did_exceed_match_limit(scratch_query_cursor);
-  TRANSFER_BUFFER[0] = (const void *)(match_count);
-  TRANSFER_BUFFER[1] = (const void *)result.contents;
-  TRANSFER_BUFFER[2] = (const void *)(did_exceed_match_limit);
+  while (ts_query_cursor_next_match(scratch_query_cursor, &match)) write_match(&writer, &match);
+  ts_query_cursor_set_match_writer(scratch_query_cursor, NULL, NULL);
+  bool exceeded = ts_query_cursor_did_exceed_match_limit(scratch_query_cursor);
+  TRANSFER_BUFFER[0] = (const void *)writer.count;
+  TRANSFER_BUFFER[1] = (const void *)writer.buffer.contents;
+  TRANSFER_BUFFER[2] = (const void *)exceeded;
 }
 
 static const uint32_t CAPTURE_PACKET_TAG_SINGLE = 0;
@@ -1386,7 +1433,6 @@ static const uint32_t CAPTURE_PACKET_TAG_CHUNK = 1;
 static const uint32_t CAPTURE_PACKET_TAG_EMIT = 2;
 
 typedef Array(uint32_t) CaptureChunkStack;
-typedef Array(const void *) CapturePacketBuffer;
 
 static void emit_capture_chunk_chain(
   TSQueryCursor *cursor,
@@ -1411,8 +1457,7 @@ static void emit_capture_chunk_chain(
     ts_query_cursor_mark_capture_chunk_emitted(cursor, id);
 
     uint32_t delta_count = chunk.total_len - chunk.base_len;
-    uint32_t index = result->size;
-    array_grow_by(result, 4 + (SIZE_OF_CAPTURE * delta_count));
+    uint32_t index = append_packet(result, 4 + (SIZE_OF_CAPTURE * delta_count));
     result->contents[index++] = (const void *)CAPTURE_PACKET_TAG_CHUNK;
     result->contents[index++] = (const void *)id;
     result->contents[index++] = (const void *)chunk.parent_id;
@@ -1424,6 +1469,20 @@ static void emit_capture_chunk_chain(
       index += SIZE_OF_NODE;
     }
   }
+}
+
+static void write_single_capture(
+  CapturePacketBuffer *result, uint32_t pattern, const TSQueryCapture *capture
+) {
+  uint32_t index = append_packet(result, 2 + SIZE_OF_CAPTURE);
+  result->contents[index++] = (const void *)CAPTURE_PACKET_TAG_SINGLE;
+  result->contents[index++] = (const void *)pattern;
+  result->contents[index++] = (const void *)capture->index;
+  marshal_node(result->contents + index, capture->node);
+}
+
+static void write_atomic_capture(void *payload, const TSQueryMatch *match) {
+  if (match->capture_count) write_single_capture(payload, match->pattern_index, match->captures);
 }
 
 void ts_query_captures_wasm(
@@ -1461,26 +1520,19 @@ void ts_query_captures_wasm(
 
   CapturePacketBuffer result = array_new();
   CaptureChunkStack chunk_stack = array_new();
+  ts_query_cursor_set_match_writer(scratch_query_cursor, write_atomic_capture, &result);
 
   TSQueryMatch match;
   uint32_t capture_index;
   uint32_t chunk_id;
-  bool has_predicates;
   while (ts_query_cursor_next_capture_chunked(
     scratch_query_cursor,
     &match,
     &capture_index,
-    &chunk_id,
-    &has_predicates
+    &chunk_id
   )) {
-    if (!has_predicates) {
-      const TSQueryCapture *capture = &match.captures[capture_index];
-      uint32_t index = result.size;
-      array_grow_by(&result, 2 + SIZE_OF_CAPTURE);
-      result.contents[index++] = (const void *)CAPTURE_PACKET_TAG_SINGLE;
-      result.contents[index++] = (const void *)(uint32_t)match.pattern_index;
-      result.contents[index++] = (const void *)capture->index;
-      marshal_node(result.contents + index, capture->node);
+    if (!chunk_id) {
+      write_single_capture(&result, match.pattern_index, &match.captures[capture_index]);
       continue;
     }
 
@@ -1494,14 +1546,14 @@ void ts_query_captures_wasm(
       );
     }
 
-    uint32_t index = result.size;
-    array_grow_by(&result, 4);
+    uint32_t index = append_packet(&result, 4);
     result.contents[index++] = (const void *)CAPTURE_PACKET_TAG_EMIT;
     result.contents[index++] = (const void *)chunk_id;
     result.contents[index++] = (const void *)(uint32_t)match.pattern_index;
     result.contents[index++] = (const void *)capture_index;
   }
 
+  ts_query_cursor_set_match_writer(scratch_query_cursor, NULL, NULL);
   array_delete(&chunk_stack);
   ts_query_cursor_disable_capture_chunks(scratch_query_cursor);
 

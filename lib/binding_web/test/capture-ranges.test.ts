@@ -234,3 +234,40 @@ it('skips left-hand text reads when capture-to-capture equality has no right-han
   expect(query.captureRanges(tree.rootNode)).toEqual([]);
   expect(predicateReads).toBe(0);
 });
+
+function captureKeys(query: Query, tree: ReturnType<typeof fixture>['tree'], options: QueryOptions) {
+  return query.captures(tree.rootNode, options).map(({ patternIndex, name, node }) =>
+    [patternIndex, name, node.startIndex, node.endIndex, node.type, node.text]);
+}
+
+it('keeps capture precedence and predicate results when several patterns share one symbol', () => {
+  const parser = new Parser().setLanguage(JavaScript);
+  dispose.push(() => { parser.delete(); });
+  const text = 'let alpha = 5; let A = alpha + 9;\nA(alpha); return;\n'.repeat(8);
+  const tree = parser.parse(text)!;
+  dispose.push(() => { tree.delete(); });
+  const query = new Query(JavaScript, `
+    (identifier) @id
+    [(identifier) (number)] @literal
+    ((identifier) @upper (#match? @upper "^[A-Z]"))
+    ((identifier) @id (#eq? @id "alpha") (#set! role "local"))
+    ((identifier) @same (#eq? @same @same))
+    ((identifier) @other (#not-any-of? @other "A" "B"))
+    (binary_expression left: (identifier) @left right: (number) @right)
+    (return_statement (identifier)? @absent)
+    ["+" ";"] @punct
+  `);
+  dispose.push(() => { query.delete(); });
+  for (const options of [{}, { startIndex: 30, endIndex: 225 }, { maxStartDepth: 3 }]) {
+    // A finite limit runs through the ordinary state pool. This small tree
+    // cannot exhaust it, so all orders and accepted matches must coincide.
+    const limited = { ...options, matchLimit: 65536 };
+    expect(captureKeys(query, tree, options)).toEqual(captureKeys(query, tree, limited));
+    expect(query.captureRanges(tree.rootNode, options)).toEqual(expected(query, tree, limited));
+    expect(query.didExceedMatchLimit()).toBe(false);
+  }
+  query.disablePattern(1);
+  query.disableCapture('id');
+  expect(captureKeys(query, tree, {})).toEqual(captureKeys(query, tree, { matchLimit: 65536 }));
+  expect(query.captureRanges(tree.rootNode)).toEqual(expected(query, tree, { matchLimit: 65536 }));
+});
