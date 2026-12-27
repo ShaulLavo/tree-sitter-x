@@ -6,30 +6,31 @@ other engine uses the TypeScript dialect of `@lezer/javascript`, `TreeFragment`,
 `highlightTree` and `classHighlighter`. The benchmark dependencies are development
 dependencies and stay out of the published package.
 
-## Measured results on December 26, 2026
+## Measured results on December 27, 2026
 
-On an Apple M1 with Chromium 159.0.8154.6, build `407aef37` reached the last
+On an Apple M1 with Chromium 159.0.8154.6, build `696ece6b` reached the last
 highlight sooner than Lezer on all seven warm inputs and five of seven cold
-inputs. Lezer was faster at highlighting a tree that was already parsed on
-all seven inputs. It also won six of seven viewport comparisons.
+inputs. The cold result for mixed lines is a tie in practice. Lezer was faster
+at highlighting a tree that was already parsed on all seven inputs. It also won
+six of seven viewport comparisons.
 
-The comparison uses `ad11bc45` as the Tree-sitter-X baseline. Each version
+The comparison uses `455221fa` as the Tree-sitter-X baseline. Each version
 generated its own grammar from `tree-sitter-typescript@0.23.2`. Lezer uses
 `@lezer/javascript@1.5.7`. The table shows median milliseconds over six
 interleaved rounds with chunked input and ten independent edits per round.
-Every synthetic case has 1,048,576 UTF-16 units. The source case has 149,593.
+Every synthetic case has 1,048,576 UTF-16 units. The source case has 149,857.
 
 | Input | Previous warm | New warm | Lezer warm | New cold | Lezer cold | New edit | Lezer edit |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Repeated declarations | 158.60 | 112.00 | 167.80 | 163.55 | 186.70 | 0.030 | 0.300 |
-| Typed functions | 394.55 | 279.75 | 446.45 | 351.15 | 461.40 | 0.070 | 0.755 |
-| Mixed lines | 112.95 | 78.65 | 124.65 | 126.00 | 139.05 | 0.045 | 0.230 |
-| Long array | 544.90 | 330.60 | 416.35 | 438.80 | 429.50 | 0.095 | 0.715 |
-| Unicode | 193.55 | 134.25 | 212.90 | 197.55 | 223.40 | 0.050 | 0.380 |
-| Bridge sources | 30.90 | 21.80 | 37.10 | 58.45 | 57.10 | 0.130 | 0.395 |
-| Repeated syntax errors | 653.40 | 513.65 | 1,654.90 | 611.50 | 1,581.05 | 399.870 | 3.090 |
+| Repeated declarations | 159.95 | 116.00 | 167.70 | 173.90 | 186.50 | 0.025 | 0.300 |
+| Typed functions | 393.75 | 294.40 | 453.65 | 369.40 | 459.50 | 0.065 | 0.760 |
+| Mixed lines | 111.85 | 83.15 | 125.30 | 137.45 | 137.55 | 0.040 | 0.230 |
+| Long array | 546.70 | 360.10 | 416.15 | 463.40 | 430.30 | 0.090 | 0.705 |
+| Unicode | 201.20 | 145.75 | 220.40 | 211.30 | 224.40 | 0.045 | 0.400 |
+| Bridge sources | 30.80 | 22.80 | 36.90 | 61.20 | 57.30 | 0.120 | 0.390 |
+| Repeated syntax errors | 668.55 | 536.90 | 1,639.05 | 633.30 | 1,607.70 | 412.905 | 3.050 |
 
-The long array edit previously took 114.405 ms. Reusing balanced list nodes
+The long array edit previously took 122.390 ms. Reusing balanced list nodes
 brought it below a tenth of a millisecond on this machine. The malformed
 fixture is a remaining problem. It forces recovery on every line, so most
 of the old tree cannot be reused safely.
@@ -38,15 +39,15 @@ of the old tree cannot be reused safely.
 
 | Asset | Previous raw | New raw | Previous gzip | New gzip |
 | --- | ---: | ---: | ---: | ---: |
-| Browser JS | 50,049 | 50,317 | 14,923 | 15,146 |
-| C runtime Wasm | 155,968 | 147,583 | 68,136 | 65,630 |
-| TypeScript grammar | 1,153,136 | 180,578 | 127,189 | 65,148 |
+| Browser JS | 50,214 | 50,482 | 14,946 | 15,169 |
+| C runtime Wasm | 166,075 | 156,329 | 72,861 | 69,664 |
+| TypeScript grammar | 1,019,598 | 169,405 | 117,795 | 61,199 |
 | Highlight queries | 4,253 | 4,253 | 1,419 | 1,419 |
-| **Tree-sitter-X total** | **1,363,406** | **382,731** | **211,667** | **147,343** |
+| **Tree-sitter-X total** | **1,240,140** | **380,469** | **207,021** | **147,451** |
 | Lezer total | 132,499 | 132,499 | 48,710 | 48,710 |
 
-The new transfer is 30.4% smaller with gzip and still 3.02 times the size of
-Lezer. With Brotli the totals were 161,579 bytes before and 125,751 after,
+The new transfer is 28.8% smaller with gzip and still 3.03 times the size of
+Lezer. With Brotli the totals were 159,963 bytes before and 125,971 after,
 compared with 41,273 for Lezer. Node 26.12.1 compressed the assets. Rebuilding
 the grammar accounts for most of the savings. Existing prebuilt grammars
 keep their original size.
