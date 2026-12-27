@@ -83,3 +83,31 @@ it('invalidates grammar-specific lookups when switching languages', async () => 
   parser.setLanguage(typescript);
   expect(parse(source).rootNode.toString()).toBe(expected);
 });
+
+it('reuses clean parts of a list that has a syntax error elsewhere', () => {
+  const half = '123, '.repeat(32768);
+  const source = 'export const a = [' + half + '[, ' + half + '];';
+  const tree = parse(source);
+  expect(tree.rootNode.hasError).toBe(true);
+  const at = source.indexOf('123', source.length / 4) + 1;
+  const next = change(tree, source, at, 0, '7');
+  let units = 0;
+  const result = parse(index => {
+    const piece = next.slice(index, index + 4096);
+    units += piece.length;
+    return piece;
+  }, tree);
+  expect(units).toBeLessThan(source.length / 4);
+  expect(result.rootNode.toString()).toBe(parse(next).rootNode.toString());
+});
+
+// Each old tree has a repetition whose first token still matches after the
+// edit, but whose error recovery comes out differently in a fresh parse.
+it.each([
+  ['t s])t t t', 9, '}'], ['n [{)n n {', 9, '$'], ['n>+>)n>+>', 9, '${'],
+] as const)('recovers from the errors in %j again after an insertion', async (source, at, insert) => {
+  parser.setLanguage(await Language.load((await helper).languageURL('bash')));
+  const tree = parse(source);
+  const next = change(tree, source, at, 0, insert);
+  expect(parse(next, tree).rootNode.toString()).toBe(parse(next).rootNode.toString());
+});

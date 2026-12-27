@@ -896,13 +896,25 @@ static bool ts_parser__same_inline_leaf(Subtree tree, Subtree token) {
   return !memcmp(&tree.data, &token.data, sizeof(tree.data));
 }
 
+// Matching the first token says nothing about error recovery later in the
+// repetition, whose outcome depends on the context it ran in. Descend to the
+// largest repetition with the same first token and no errors or fragile edges.
+static Subtree ts_parser__clean_repetition(TSParser *self, Subtree tree) {
+  while (ts_subtree_repeat_depth(tree)) {
+    if (!ts_subtree_error_cost(tree) && !ts_subtree_is_fragile(tree)) return tree;
+    reusable_node_descend(&self->reusable_node);
+    tree = reusable_node_tree(&self->reusable_node);
+  }
+  return NULL_SUBTREE;
+}
+
 static void ts_parser__defer_reuse(
   TSParser *self, StackVersion version, TSStateId *state, Subtree tree,
   const TableEntry *entry, Subtree *recheck
 ) {
   if (ts_subtree_repeat_depth(tree) && entry->action_count && !ts_subtree_extra(tree)) {
-    *recheck = tree;
-    return;
+    *recheck = ts_parser__clean_repetition(self, tree);
+    if (recheck->ptr) return;
   }
   // A fresh parse lexes an extra before reducing a reused node preceding
   // it. Inside a non-terminal extra a later breakdown cannot reach it.
