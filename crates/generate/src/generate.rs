@@ -76,7 +76,7 @@ struct GeneratedParser {
 const LANGUAGE_VERSION: usize = 15;
 
 pub const ALLOC_HEADER: &str = include_str!("templates/alloc.h");
-pub const ARRAY_HEADER: &str = include_str!("templates/array.h");
+pub const ARRAY_HEADER: &str = include_str!("array.h.inc");
 pub const PARSER_HEADER: &str = include_str!("parser.h.inc");
 
 pub type GenerateResult<T> = Result<T, GenerateError>;
@@ -160,9 +160,8 @@ pub struct IoError {
 
 impl PartialEq for IoError {
     fn eq(&self, other: &Self) -> bool {
-        self.path == other.path
-            && self.error.kind() == other.error.kind()
-            && self.error.raw_os_error() == other.error.raw_os_error()
+        let identity = |error: &std::io::Error| (error.kind(), error.raw_os_error());
+        self.path == other.path && identity(&self.error) == identity(&other.error)
     }
 }
 
@@ -1043,6 +1042,20 @@ mod tests {
             })
             .expect("Failed to find TREE_SITTER_LANGUAGE_VERSION definition in api.h");
         assert_eq!(LANGUAGE_VERSION, api_language_version);
+    }
+
+    #[test]
+    fn test_array_header_in_sync() {
+        // Standalone scanners have no runtime assertion or compiler attribute headers.
+        let standalone = include_str!("../../../lib/src/array.h")
+            .replace("#include \"./attributes.h\"\n#include \"./ts_assert.h\"\n", "\n#include <assert.h>")
+            .replace("ts_assert(", "assert(")
+            .replace("TS_UNLIKELY(src_offset < old_size_bytes)", "src_offset < old_size_bytes")
+            .replace(
+                "#if defined(__GNUC__) || defined(__clang__)\nstatic TS_COLD TS_UNUSED\n#else\nstatic inline\n#endif\n",
+                "static inline ",
+            );
+        assert_eq!(super::ARRAY_HEADER, standalone);
     }
 
     #[test]
