@@ -1488,6 +1488,16 @@ static void ts_query__build_symbol_pattern_map(TSQuery *self) {
   self->error_pattern_map_index = UINT32_MAX;
   self->needs_root_status = self->wildcard_root_pattern_count != 0;
 
+  // Skipping a `?` or `*` child with an end anchor moves the anchor to the last
+  // matched node. Only a skip at depth 1 can move it to the pattern's root.
+  for (uint32_t i = 0; i < self->steps.size; i++) {
+    const QueryStep *step = array_get(&self->steps, i);
+    if (step->depth == 1 && step->alternative_is_skip && step->is_last_child) {
+      self->needs_root_status = true;
+      break;
+    }
+  }
+
   for (uint32_t i = self->wildcard_root_pattern_count; i < self->pattern_map.size; i++) {
     PatternEntry *entry = array_get(&self->pattern_map, i);
     const QueryStep *step = array_get(&self->steps, entry->step_index);
@@ -4862,8 +4872,9 @@ static inline bool ts_query_cursor__parent_is_error(
   );
 }
 
-// Rooted patterns start with an immediate match. Without a field, a
-// supertype or an end anchor, their first step never needs sibling facts.
+// Rooted patterns start with an immediate match. Without a field, a supertype
+// or an end anchor, including one moved to the root by skipping an optional
+// child, their first step never needs sibling facts.
 static inline void ts_query_cursor__status(
   const TSQueryCursor *self,
   TSFieldId *field,

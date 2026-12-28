@@ -97,6 +97,58 @@ beforeAll(async () => {
 });
 
 describe('differential against upstream web-tree-sitter', () => {
+  // Skipping an optional child moves its end anchor to the last matched node,
+  // which can be the root of the pattern.
+  describe('end anchors on skipped children', () => {
+    const cases = [
+      { input: '[{"b":2,"c":3}, 1]', source: '(object . (pair)? @d .) @c', starts: [] },
+      { input: '[{"b":2,"c":3}, 1]', source: '(object . (pair)* @d .) @c', starts: [] },
+      { input: '[{"b":2}, 1]', source: '(object . (pair)? @d .) @c', starts: [1] },
+      { input: '["ab", 1]', source: '(string (escape_sequence)? @e .) @s', starts: [] },
+      { input: '[{}, {}]', source: '(object (pair)? @d .) @c', starts: [5] },
+      { input: '[{}, {}]', source: '(object (pair)* @d .) @c', starts: [5] },
+      { input: '[{}, {}]', source: '(object (pair)? (comment)? .) @c', starts: [5] },
+      { input: '[{}, {}]', source: '(object [(pair) (comment)]? @d .) @c', starts: [5] },
+      { input: '[{}, {}]', source: '[(object (pair)? .) (array (object)? .)] @c', starts: [0, 5] },
+      { input: '[[{}, {}], 1]', source: '(array (object (pair)? @d .) @c)', starts: [6] },
+    ];
+    // The first keeps a match in progress while objects are visited. The second does not.
+    const pending = '(array (object)+ @z)';
+    const finished = '(number) @z';
+    const variants = cases.flatMap(({ input, source, starts }) => [
+      { input, source, starts, pattern: 0 },
+      { input, source: `${source} ${pending}`, starts, pattern: 0 },
+      { input, source: `${finished} ${source}`, starts, pattern: 1 },
+    ]);
+
+    it.each(variants)('matches $source in $input', async ({ input, source, starts, pattern }) => {
+      const bytes = readFileSync(path.join(root, 'target/release/tree-sitter-json.wasm'));
+      const language = await ours.Language.load(bytes);
+      const referenceLanguage = await upstream.Language.load(bytes);
+      const parser = new ours.Parser().setLanguage(language);
+      const referenceParser = new upstream.Parser().setLanguage(referenceLanguage);
+      const tree = parser.parse(input)!;
+      const referenceTree = referenceParser.parse(input)!;
+      const query = new ours.Query(language, source);
+      const reference = new upstream.Query(referenceLanguage, source);
+      try {
+        const captured = query.matches(tree.rootNode)
+          .filter(match => match.patternIndex === pattern)
+          .flatMap(match => match.captures)
+          .filter(capture => capture.name === 'c' || capture.name === 's');
+        expect(captured.map(capture => capture.node.startIndex)).toEqual(starts);
+        compareHighlightCaptures(query, reference, tree, referenceTree);
+      } finally {
+        query.delete();
+        reference.delete();
+        tree.delete();
+        referenceTree.delete();
+        parser.delete();
+        referenceParser.delete();
+      }
+    });
+  });
+
   it('preserves alternative guarantees across different Ruby analysis stack depths', async () => {
     const bytes = readFileSync(path.join(root, 'target/release/tree-sitter-ruby.wasm'));
     const source = '(method name: [(identifier) (constant)] @function.method)';
