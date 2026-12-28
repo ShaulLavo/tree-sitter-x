@@ -3104,9 +3104,18 @@ static bool ts_query__find_start_steps(
 // repetition loop back to copies of the start steps that cannot skip all of the content.
 // This loses no matches, because an empty iteration changes nothing. If the content has no
 // start steps, then there is nothing to repeat, and the pattern continues at the next step.
+//
+// Within an alternation, a branch's first step also leads to the next branch. If that step
+// matches no node, then the same copies keep the repetition within its branch.
 static void ts_query__break_empty_loop(TSQuery *self, uint32_t repeat_index, StepIndexArray *start_steps) {
   uint32_t start_index = array_get(&self->steps, repeat_index)->alternative_index;
-  if (!ts_query__find_start_steps(self, start_index, repeat_index, start_steps)) return;
+  const QueryStep *start_step = array_get(&self->steps, start_index);
+  bool leads_to_next_branch =
+    start_step->is_pass_through &&
+    start_step->alternative_index != NONE &&
+    start_step->alternative_index > repeat_index;
+  bool can_be_empty = ts_query__find_start_steps(self, start_index, repeat_index, start_steps);
+  if (!can_be_empty && !leads_to_next_branch) return;
 
   // When all of the content is skipped, the next step to match is the one after the
   // repetition, so a skip must see that step's depth.
@@ -3121,7 +3130,7 @@ static void ts_query__break_empty_loop(TSQuery *self, uint32_t repeat_index, Ste
     return;
   }
 
-  if (next_depth != PATTERN_DONE_MARKER) repeat_step->depth = next_depth;
+  if (can_be_empty && next_depth != PATTERN_DONE_MARKER) repeat_step->depth = next_depth;
   repeat_step->alternative_index = self->steps.size;
   for (uint32_t i = 0; i < start_steps->size; i++) {
     bool is_last = i + 1 == start_steps->size;
@@ -3144,11 +3153,13 @@ static bool ts_query__clean_loop_in_alternation(TSQuery *self, uint32_t repeat_i
   QueryStep *repeat_step = array_get(&self->steps, repeat_index);
   if (!repeat_step->is_inside_alternation) return false;
 
-  // Check if the target has a forward alternative from alternation linking
+  // A step that matches no node cannot be copied, because it only leads to other steps.
   uint32_t target_index = repeat_step->alternative_index;
+  if (array_get(&self->steps, target_index)->is_pass_through) return false;
+
+  // Check if the target has a forward alternative from alternation linking
   uint32_t target_alternative_index = array_get(&self->steps, target_index)->alternative_index;
   if (target_alternative_index <= target_index || target_alternative_index >= end) return false;
-  if (ts_query__is_empty_step(self, target_index)) return false;
 
   repeat_step->alternative_index = self->steps.size;
   ts_query__push_loop_step(self, target_index, NONE);
@@ -3165,6 +3176,38 @@ static void ts_query__finish_repetitions(TSQuery *self, uint32_t start, uint32_t
     ts_query__break_empty_loop(self, i, &start_steps);
   }
   array_delete(&start_steps);
+}
+
+// If a state at this step can only go on to one later step, without matching a node, then
+// return that step. Otherwise, return the step itself.
+static uint32_t ts_query__only_next_step(const TSQuery *self, uint32_t step_index) {
+  const QueryStep *step = array_get(&self->steps, step_index);
+  if (step->is_dead_end && step->alternative_index != NONE) return step->alternative_index;
+  if (step->is_pass_through && step->alternative_index == step_index + 1) return step_index + 1;
+  return step_index;
+}
+
+static bool ts_query__only_lead_to_same_step(const TSQuery *self, uint32_t left, uint32_t right) {
+  while (left != right) {
+    uint32_t *earlier = left < right ? &left : &right;
+    uint32_t next_index = ts_query__only_next_step(self, *earlier);
+    if (next_index <= *earlier) return false;
+    *earlier = next_index;
+  }
+  return true;
+}
+
+// The query cursor splits a state at a pass-through step. If both ways lead to the same step
+// without matching a node, as in `[((#set! a b))+ ((#set! a b))+]`, then the number of states
+// doubles with each such group. Leave only one way there. The two ways go through later
+// steps, so handle those first.
+static void ts_query__join_empty_branches(TSQuery *self) {
+  for (uint32_t i = self->steps.size; i-- > 0;) {
+    QueryStep *step = array_get(&self->steps, i);
+    if (!step->is_pass_through) continue;
+    if (!ts_query__only_lead_to_same_step(self, i + 1, step->alternative_index)) continue;
+    step->alternative_index = i + 1;
+  }
 }
 
 // Read one S-expression pattern from the stream, and incorporate it into
@@ -3910,6 +3953,7 @@ TSQuery *ts_query_new(
     return NULL;
   }
 
+  ts_query__join_empty_branches(self);
   ts_query__build_symbol_pattern_map(self);
 
   #ifdef DEBUG_DUMP_STEPS
@@ -5459,6 +5503,8 @@ static inline bool ts_query_cursor__advance(
               if (child_step->is_pass_through) {
                 child_state->step_index++;
                 k--;
+                // If both ways are the same, then there is nothing to split.
+                if (child_step->alternative_index == child_state->step_index) continue;
               }
 
               // A `?`/`*` zero-skip past a step that carries a trailing last-child

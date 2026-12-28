@@ -406,6 +406,107 @@ fn test_alternation_with_repeated_predicate() {
     );
 }
 
+/// A loop back to the group's start must not lead to the next branch, or match any other node.
+#[test]
+fn test_repeated_branch_that_starts_with_repeated_predicate() {
+    run_with_hang_limit(
+        &test_name!(test_repeated_branch_that_starts_with_repeated_predicate),
+        || {
+            // In each context, `X` stands for the group with the predicate.
+            let contexts = [
+                "(document [(X (number) @n)+ (string)] (true) @t)",
+                "(document [(X (number) @n)* (string)] (true))",
+                "(document [(X (number))+ @g (string)] (true))",
+                "(document [(X (number) @n (null)? @z)+ (string) @s] (true) @t)",
+                "(document [(X X (number)? @n)+ (string) @s] (true) @t)",
+                "(document [((X (number) @n)+ (null) @z)+ (string)] (true) @t)",
+                "(document [(string) (X (number) @n)+ (null)] (true) @t)",
+            ];
+            let sources = ["1 2 true", "1 null 2 true", "1 2 null 3 null true 4 true"];
+            allocations::record(|| {
+                let language = get_language("json");
+                for context in contexts {
+                    let reference = context.replace('X', "((#set! a b))");
+                    for predicate in REPEATED_PREDICATES.iter().chain(&["((#set! a b))*"]) {
+                        let pattern = context.replace('X', predicate);
+                        for source in sources {
+                            assert_same_results(&language, &pattern, &reference, source);
+                        }
+                    }
+                }
+            });
+
+            assert_captures(&[
+                (
+                    "(document [(((#set! a b))+ (number))+ @g (string)] (true))",
+                    "1 null 2 true",
+                    &[&["g 1"], &["g 2"]],
+                ),
+                (
+                    "(document [(((#set! a b))+ (number) @n)* (string)] (true))",
+                    "1 2 true",
+                    &[&["n 1", "n 2"]],
+                ),
+            ]);
+        },
+    );
+}
+
+/// A group without node patterns leaves a state only one way to go on. If there were two, the
+/// number of states would double with each group.
+#[test]
+fn test_many_repeated_predicates_do_not_add_states() {
+    run_with_hang_limit(
+        &test_name!(test_many_repeated_predicates_do_not_add_states),
+        || {
+            let groups = [
+                "X+",
+                "X*",
+                "X?",
+                "(X*)*",
+                "(X+)*",
+                "[X+ X+]",
+                "[X* X* X*]",
+                "[(X* X+) X?]*",
+            ];
+            let groups_with_node = ["[(true) X*]", "(X* (true)?)+"];
+
+            for group in groups.iter().chain(&groups_with_node) {
+                let row = [*group; 25].join(" ");
+                assert_few_states(&format!("(document (null) @z {row} (number) @n)"));
+            }
+            for group in groups {
+                for quantifier in ["+", "*"] {
+                    let nested = (0..20).fold("(number)? @n".to_string(), |content, _| {
+                        format!("({group} {content}){quantifier}")
+                    });
+                    assert_few_states(&format!("(document (null) @z {nested})"));
+                }
+            }
+        },
+    );
+}
+
+/// Each state in progress needs a list for its captures, so a limit on the number of lists
+/// also limits the number of states. The patterns here need less than half of this limit.
+fn assert_few_states(pattern: &str) {
+    const MAX_STATES: u32 = 1024;
+    let source = "null 1";
+    let pattern = pattern.replace('X', "((#set! a b))");
+    println!("pattern: {pattern}");
+    let language = get_language("json");
+    let query = Query::new(&language, &pattern).unwrap();
+    let mut parser = Parser::new();
+    parser.set_language(&language).unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    let mut cursor = QueryCursor::new();
+    cursor.set_match_limit(MAX_STATES);
+    let matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    let matches = collect_matches(matches, &query, source);
+    assert_eq!(matches, [(0, vec![("z", "null"), ("n", "1")])], "{pattern}");
+    assert!(!cursor.did_exceed_match_limit(), "{pattern}");
+}
+
 /// The anchor in the group is on the very first step of the query.
 #[test]
 fn test_optional_group_that_starts_with_predicate_and_anchor() {
