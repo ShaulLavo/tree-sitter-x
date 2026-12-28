@@ -31,6 +31,7 @@
 #define MAX_STATE_PREDECESSOR_COUNT 256
 #define MAX_ANALYSIS_STATE_DEPTH 8
 #define MAX_ANALYSIS_ITERATION_COUNT 256
+#define ANALYSIS_SUCCESSOR_LIST_COUNT 1024
 
 /*
  * Stream - A sequence of unicode characters derived from a UTF8 string.
@@ -227,7 +228,28 @@ typedef struct {
 
 typedef Array(AnalysisState *) AnalysisStateSet;
 
+// A transition of a parse state, and the first node of a subgraph that it leads to.
 typedef struct {
+  uint32_t transition_index;
+  uint32_t node_index;
+} AnalysisSuccessor;
+
+/*
+ * AnalysisSuccessorList - The successors for one position in a subgraph. Finding them takes most
+ * of the time of a query analysis. Many analysis states have the same position, for example the
+ * ones that wait for the branches of an alternation, so the lists are kept in a table. A list
+ * replaces the previous one in its place of the table.
+ */
+typedef struct {
+  TSSymbol symbol;
+  TSStateId parse_state;
+  uint32_t child_index;
+  bool is_valid;
+  Array(AnalysisSuccessor) successors;
+} AnalysisSuccessorList;
+
+typedef struct {
+  Array(AnalysisSuccessorList) successor_lists;
   AnalysisStateSet states;
   AnalysisStateSet next_states;
   AnalysisStateSet deeper_states;
@@ -1268,6 +1290,7 @@ static inline void analysis_state_set__insert_sorted(
 
 static inline QueryAnalysis query_analysis__new(void) {
   QueryAnalysis self = {
+    .successor_lists = array_new(),
     .states = array_new(),
     .next_states = array_new(),
     .deeper_states = array_new(),
@@ -1276,6 +1299,7 @@ static inline QueryAnalysis query_analysis__new(void) {
     .finished_parent_symbols = array_new(),
     .did_abort = false,
   };
+  array_grow_by(&self.successor_lists, ANALYSIS_SUCCESSOR_LIST_COUNT);
   return self;
 }
 
@@ -1284,6 +1308,10 @@ static inline void query_analysis__delete(QueryAnalysis *self) {
   analysis_state_set__delete(&self->next_states);
   analysis_state_set__delete(&self->deeper_states);
   analysis_state_set__delete(&self->state_pool);
+  for (uint32_t i = 0; i < self->successor_lists.size; i++) {
+    array_delete(&array_get(&self->successor_lists, i)->successors);
+  }
+  array_delete(&self->successor_lists);
   array_delete(&self->final_step_indices);
   array_delete(&self->finished_parent_symbols);
 }
@@ -1812,6 +1840,53 @@ static inline void ts_query__analyze_subgraph_nodes(
   }
 }
 
+// Get the transitions of a parse state that lead to nodes of a subgraph.
+static const AnalysisSuccessorList *query_analysis__find_successors(
+  QueryAnalysis *self,
+  const AnalysisSubgraph *subgraph,
+  const AnalysisTransitionTable *transition_table,
+  TSStateId parse_state,
+  uint32_t child_index
+) {
+  uint32_t hash = parse_state + child_index * 31 + subgraph->symbol * 7;
+  AnalysisSuccessorList *list = array_get(&self->successor_lists, hash % ANALYSIS_SUCCESSOR_LIST_COUNT);
+  if (
+    list->is_valid &&
+    list->symbol == subgraph->symbol &&
+    list->parse_state == parse_state &&
+    list->child_index == child_index
+  ) return list;
+
+  list->is_valid = true;
+  list->symbol = subgraph->symbol;
+  list->parse_state = parse_state;
+  list->child_index = child_index;
+  array_clear(&list->successors);
+  if (parse_state >= transition_table->state_count) return list;
+
+  uint32_t transition_end = transition_table->offsets[parse_state + 1];
+  for (uint32_t i = transition_table->offsets[parse_state]; i < transition_end; i++) {
+    const AnalysisTransition *transition = array_get(&transition_table->transitions, i);
+    uint32_t succ_child_index = transition->is_extra ? child_index : child_index + 1;
+    if (succ_child_index >= 128) continue;
+    uint32_t node_index;
+    if (!analysis_subgraph__find_nodes(
+      subgraph,
+      transition->next_state,
+      succ_child_index,
+      transition_table->state_count,
+      &node_index
+    )) {
+      continue;
+    }
+    array_push(&list->successors, ((AnalysisSuccessor) {
+      .transition_index = i,
+      .node_index = node_index,
+    }));
+  }
+  return list;
+}
+
 static void ts_query__advance_analysis_state(
   const TSQuery *self,
   const AnalysisSubgraph *subgraph,
@@ -1825,24 +1900,17 @@ static void ts_query__advance_analysis_state(
   const TSFieldId parent_field_id = analysis_state__top(state)->field_id;
   const uint32_t child_index = analysis_state__top(state)->child_index;
   const QueryStep * const step = array_get(&self->steps, state->step_index);
-
-  if (parse_state >= transition_table->state_count) return;
-  uint32_t transition_start = transition_table->offsets[parse_state];
-  uint32_t transition_end = transition_table->offsets[parse_state + 1];
-  for (uint32_t t = transition_start; t < transition_end; t++) {
-    const AnalysisTransition *transition = array_get(&transition_table->transitions, t);
-    uint32_t succ_child_index = transition->is_extra ? child_index : child_index + 1;
-    if (succ_child_index >= 128) continue;
-    uint32_t node_index;
-    if (!analysis_subgraph__find_nodes(
-      subgraph,
-      transition->next_state,
-      succ_child_index,
-      transition_table->state_count,
-      &node_index
-    )) {
-      continue;
-    }
+  const AnalysisSuccessorList *list = query_analysis__find_successors(
+    analysis,
+    subgraph,
+    transition_table,
+    parse_state,
+    child_index
+  );
+  for (uint32_t i = 0; i < list->successors.size; i++) {
+    const AnalysisSuccessor *successor = array_get(&list->successors, i);
+    const AnalysisTransition *transition =
+      array_get(&transition_table->transitions, successor->transition_index);
     ts_query__analyze_subgraph_nodes(
       self,
       subgraph,
@@ -1854,8 +1922,8 @@ static void ts_query__advance_analysis_state(
       child_index,
       parent_field_id,
       transition->next_state,
-      succ_child_index,
-      node_index,
+      transition->is_extra ? child_index : child_index + 1,
+      successor->node_index,
       state_index,
       recursion_depth_limit
     );
