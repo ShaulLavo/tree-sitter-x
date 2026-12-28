@@ -218,5 +218,6 @@ describe('TextBuffer', () => {
       buffer.delete();
       parser.delete();
     }
-  });
+    // A hang limit, not a speed check: over 200 parses, usually on the unoptimized debug runtime.
+  }, 60_000);
 });
