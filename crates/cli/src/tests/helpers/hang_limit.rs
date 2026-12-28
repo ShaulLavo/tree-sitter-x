@@ -13,6 +13,17 @@ const CHILD_ENV: &str = "TREE_SITTER_HANG_LIMIT_CHILD";
 const HANG_LIMIT: Duration = Duration::from_secs(30);
 const MAX_ALLOCATION_SIZE: usize = 64 * 1024 * 1024;
 
+/// The full name of a test in the calling module, for `run_with_hang_limit`.
+macro_rules! test_name {
+    ($name:ident) => {
+        module_path!()
+            .split_once("::")
+            .map(|(_, module)| format!("{module}::{}", stringify!($name)))
+            .unwrap()
+    };
+}
+pub(crate) use test_name;
+
 /// Run the body of a test in a child process, and fail if it does not finish.
 ///
 /// Code that loops forever inside the C library cannot be interrupted, and may allocate

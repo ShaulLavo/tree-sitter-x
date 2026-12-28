@@ -5,45 +5,11 @@
 use tree_sitter::{Language, Parser, Query, QueryCursor};
 
 use super::helpers::{
-    allocations, fixtures::get_language, hang_limit::run_with_hang_limit,
-    query_helpers::collect_matches,
+    allocations,
+    fixtures::get_language,
+    hang_limit::{run_with_hang_limit, test_name},
+    query_helpers::{assert_captures, captures_by_match, collect_matches},
 };
-
-macro_rules! test_name {
-    ($name:ident) => {
-        module_path!()
-            .split_once("::")
-            .map(|(_, module)| format!("{module}::{}", stringify!($name)))
-            .unwrap()
-    };
-}
-
-/// The captures of each match, without the empty matches of patterns that can match nothing.
-fn captures_by_match(language: &Language, pattern: &str, source: &str) -> Vec<Vec<String>> {
-    println!("pattern: {pattern}, source: {source}");
-    let query = Query::new(language, pattern).unwrap();
-    let mut parser = Parser::new();
-    parser.set_language(language).unwrap();
-    let tree = parser.parse(source, None).unwrap();
-    let mut cursor = QueryCursor::new();
-    let matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
-    collect_matches(matches, &query, source)
-        .into_iter()
-        .map(|(_, captures)| captures)
-        .filter(|captures| !captures.is_empty())
-        .map(|captures| captures.iter().map(|(n, t)| format!("{n} {t}")).collect())
-        .collect()
-}
-
-fn assert_captures(rows: &[(&str, &str, &[&[&str]])]) {
-    allocations::record(|| {
-        let language = get_language("json");
-        for (pattern, source, expected) in rows {
-            let actual = captures_by_match(&language, pattern, source);
-            assert_eq!(&actual, expected, "pattern: {pattern}, source: {source}");
-        }
-    });
-}
 
 #[test]
 fn test_repeated_optional_pattern_is_the_same_as_zero_or_more() {
