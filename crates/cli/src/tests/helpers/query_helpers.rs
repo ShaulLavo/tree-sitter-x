@@ -381,6 +381,21 @@ pub fn assert_captures(rows: &[(&str, &str, &[&[&str]])]) {
     });
 }
 
+/// Check the order in which `QueryCursor::captures` returns the captures of all matches.
+pub fn assert_capture_order(rows: &[(&str, &str, &[&str])]) {
+    allocations::record(|| {
+        let language = get_language("json");
+        for (pattern, source, expected) in rows {
+            let query = Query::new(&language, pattern).unwrap();
+            let tree = parse(&language, source);
+            let mut cursor = QueryCursor::new();
+            let captures = cursor.captures(&query, tree.root_node(), source.as_bytes());
+            let actual = join_captures(&collect_captures(captures, &query, source));
+            assert_eq!(&actual, expected, "pattern: {pattern}, source: {source}");
+        }
+    });
+}
+
 pub fn collect_captures<'a>(
     captures: impl StreamingIterator<Item = (QueryMatch<'a, 'a>, usize)>,
     query: &'a Query,
