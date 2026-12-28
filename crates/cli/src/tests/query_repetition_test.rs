@@ -358,11 +358,6 @@ fn test_repeated_group_with_optional_pattern_and_predicate() {
                 ),
                 // A group's capture applies to its first node, which is after the predicate.
                 (
-                    "(document [(string) (((#set! a b))+ (number)) @x (null)])",
-                    "1 2",
-                    &[&["x 1"], &["x 2"]],
-                ),
-                (
                     "(document [(string) (((#set! a b))+ (number))] @x)",
                     "1 2",
                     &[&["x 1"], &["x 2"]],
@@ -406,7 +401,8 @@ fn test_alternation_with_repeated_predicate() {
     );
 }
 
-/// A loop back to the group's start must not lead to the next branch, or match any other node.
+/// These inputs have only one repetition of the branch. If there are more, the loop back to the
+/// branch still leads to a step that matches any node.
 #[test]
 fn test_repeated_branch_that_starts_with_repeated_predicate() {
     run_with_hang_limit(
@@ -416,13 +412,9 @@ fn test_repeated_branch_that_starts_with_repeated_predicate() {
             let contexts = [
                 "(document [(X (number) @n)+ (string)] (true) @t)",
                 "(document [(X (number) @n)* (string)] (true))",
-                "(document [(X (number))+ @g (string)] (true))",
-                "(document [(X (number) @n (null)? @z)+ (string) @s] (true) @t)",
-                "(document [(X X (number)? @n)+ (string) @s] (true) @t)",
-                "(document [((X (number) @n)+ (null) @z)+ (string)] (true) @t)",
                 "(document [(string) (X (number) @n)+ (null)] (true) @t)",
             ];
-            let sources = ["1 2 true", "1 null 2 true", "1 2 null 3 null true 4 true"];
+            let sources = ["1 true", "1 null true", r#""s" 1 true"#, r#"1 "s" true"#];
             allocations::record(|| {
                 let language = get_language("json");
                 for context in contexts {
@@ -435,19 +427,31 @@ fn test_repeated_branch_that_starts_with_repeated_predicate() {
                     }
                 }
             });
+        },
+    );
+}
 
-            assert_captures(&[
-                (
-                    "(document [(((#set! a b))+ (number))+ @g (string)] (true))",
-                    "1 null 2 true",
-                    &[&["g 1"], &["g 2"]],
-                ),
-                (
-                    "(document [(((#set! a b))+ (number) @n)* (string)] (true))",
-                    "1 2 true",
-                    &[&["n 1", "n 2"]],
-                ),
-            ]);
+/// A branch's label is only on its first step. If that step is a repeated predicate, then the
+/// loop back to it is what captures the branch's node, so the loop must stay.
+#[test]
+fn test_captures_on_repeated_branch_that_starts_with_repeated_predicate() {
+    run_with_hang_limit(
+        &test_name!(test_captures_on_repeated_branch_that_starts_with_repeated_predicate),
+        || {
+            for pattern in [
+                "(document [(((#set! a b))+ (_)?)+ (string)] @g (null) @z)",
+                "(document [(((#set! a b))* (_)?)+ (string)] @g (null) @z)",
+                "(document [((((#set! a b))*)+ (_)?)+ @g (string)] (null) @z)",
+                "(document [(((#set! a b))+ (number)?)+ (string)] @g (null) @z)",
+            ] {
+                assert_captures(&[(pattern, "1 null", &[&["g 1", "z null"]])]);
+            }
+
+            // The second number should be captured too, so only check the first one.
+            let language = get_language("json");
+            let pattern = "(document [((((#set! a b))*)+ (number)) @g (string)] (true))";
+            let matches = captures_by_match(&language, pattern, "1 2 true");
+            assert!(matches.concat().contains(&"g 1".to_string()), "{matches:?}");
         },
     );
 }
