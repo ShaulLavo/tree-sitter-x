@@ -107,7 +107,7 @@ impl CTest {
     }
 }
 
-fn runner_command(exe_path: &Path) -> Command {
+pub(super) fn runner_command(exe_path: &Path) -> Command {
     let runner_var = format!(
         "CARGO_TARGET_{}_RUNNER",
         env!("BUILD_TARGET").to_ascii_uppercase().replace('-', "_")
