@@ -26,7 +26,6 @@
 "ts_node_descendant_for_index_wasm",
 "ts_node_descendant_for_position_wasm",
 "ts_node_descendants_of_type_wasm",
-"ts_node_end_index_wasm",
 "ts_node_end_index_at_wasm",
 "ts_node_end_point_wasm",
 "ts_node_has_changes_wasm",

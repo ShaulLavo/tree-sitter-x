@@ -91,6 +91,44 @@ function compareHighlightCaptures(a: ours.Query, b: ours.Query, tree: ours.Tree,
   expect(spans).toEqual(expected);
 }
 
+interface EndAnchorCase {
+  input: string;
+  source: string;
+  starts: number[];
+  pattern: number;
+}
+
+function outerCaptureStarts(query: ours.Query, tree: ours.Tree, pattern: number) {
+  return query.matches(tree.rootNode)
+    .filter(match => match.patternIndex === pattern)
+    .flatMap(match => match.captures)
+    .filter(capture => capture.name === 'c' || capture.name === 's')
+    .map(capture => capture.node.startIndex);
+}
+
+function checkEndAnchor(
+  language: ours.Language, referenceLanguage: ours.Language,
+  { input, source, starts, pattern }: EndAnchorCase,
+) {
+  const parser = new ours.Parser().setLanguage(language);
+  const referenceParser = new upstream.Parser().setLanguage(referenceLanguage);
+  const tree = parser.parse(input)!;
+  const referenceTree = referenceParser.parse(input)!;
+  const query = new ours.Query(language, source);
+  const reference = new upstream.Query(referenceLanguage, source);
+  try {
+    expect(outerCaptureStarts(query, tree, pattern)).toEqual(starts);
+    compareHighlightCaptures(query, reference, tree, referenceTree);
+  } finally {
+    query.delete();
+    reference.delete();
+    tree.delete();
+    referenceTree.delete();
+    parser.delete();
+    referenceParser.delete();
+  }
+}
+
 beforeAll(async () => {
   await ours.Parser.init();
   await upstream.Parser.init();
@@ -129,28 +167,8 @@ describe('differential against upstream web-tree-sitter', () => {
       referenceLanguage = await upstream.Language.load(bytes);
     });
 
-    it.each(variants)('matches $source in $input', ({ input, source, starts, pattern }) => {
-      const parser = new ours.Parser().setLanguage(language);
-      const referenceParser = new upstream.Parser().setLanguage(referenceLanguage);
-      const tree = parser.parse(input)!;
-      const referenceTree = referenceParser.parse(input)!;
-      const query = new ours.Query(language, source);
-      const reference = new upstream.Query(referenceLanguage, source);
-      try {
-        const captured = query.matches(tree.rootNode)
-          .filter(match => match.patternIndex === pattern)
-          .flatMap(match => match.captures)
-          .filter(capture => capture.name === 'c' || capture.name === 's');
-        expect(captured.map(capture => capture.node.startIndex)).toEqual(starts);
-        compareHighlightCaptures(query, reference, tree, referenceTree);
-      } finally {
-        query.delete();
-        reference.delete();
-        tree.delete();
-        referenceTree.delete();
-        parser.delete();
-        referenceParser.delete();
-      }
+    it.each(variants)('matches $source in $input', variant => {
+      checkEndAnchor(language, referenceLanguage, variant);
     });
   });
 

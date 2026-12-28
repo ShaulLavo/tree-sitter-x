@@ -1050,11 +1050,6 @@ uint32_t ts_node_start_index_wasm(const TSTree *tree) {
   return byte_to_code_unit(ts_node_start_byte(node));
 }
 
-uint32_t ts_node_end_index_wasm(const TSTree *tree) {
-  TSNode node = unmarshal_node(tree);
-  return byte_to_code_unit(ts_node_end_byte(node));
-}
-
 // End offsets depend only on the subtree and its start. Pass both values
 // directly so reading a range does not require a transfer-buffer round trip.
 uint32_t ts_node_end_index_at_wasm(const TSTree *tree, const void *id, uint32_t start) {

@@ -168,7 +168,6 @@ interface WasmModule {
   _ts_node_start_point_wasm(_0: number): void;
   _ts_node_end_point_wasm(_0: number): void;
   _ts_node_start_index_wasm(_0: number): number;
-  _ts_node_end_index_wasm(_0: number): number;
   _ts_node_end_index_at_wasm(tree: number, id: number, start: number): number;
   _ts_node_to_string_wasm(_0: number): number;
   _ts_node_children_wasm(_0: number): void;
