@@ -378,6 +378,8 @@ struct TSQueryCursor {
   bool ascending;
   bool halted;
   bool did_exceed_match_limit;
+  // Whether states were added, removed or advanced since they were last compared.
+  bool did_change_states;
 };
 
 static const TSQueryError PARENT_DONE = -1;
@@ -4173,6 +4175,7 @@ void ts_query_cursor_exec(
   self->write_match = NULL;
   self->write_payload = NULL;
   self->did_exceed_match_limit = false;
+  self->did_change_states = false;
   self->work_count = 0;
   self->query_options = NULL;
   self->query_state = (TSQueryCursorState) {0};
@@ -4542,6 +4545,7 @@ static void ts_query_cursor__add_state(
     .needs_parent = step->depth == 1,
     .dead = false,
   }));
+  self->did_change_states = true;
 }
 
 // Acquire a capture list for this state. If there are no capture lists left in the
@@ -4585,6 +4589,7 @@ static CaptureList *ts_query_cursor__prepare_to_capture(
   state->capture_list_id = other_state->capture_list_id;
   other_state->capture_list_id = CAPTURE_LIST_NONE;
   other_state->dead = true;
+  self->did_change_states = true;
   CaptureList *list = capture_list_pool_get_mut(
     &self->capture_list_pool,
     state->capture_list_id
@@ -4822,9 +4827,11 @@ static bool ts_query_cursor__compare_with_later_states(TSQueryCursor *self, uint
 }
 
 // Compare the states with each other, and move the ones that are at the end of their pattern to
-// the list of finished states. Return whether there are any.
+// the list of finished states. Return whether there are any. The result only depends on the
+// states, so this is not necessary at a node that did not change any of them.
 static bool ts_query_cursor__finish_states(TSQueryCursor *self) {
   bool did_match = false;
+  self->did_change_states = false;
   for (uint32_t i = 0; i < self->states.size; i++) {
     array_get(&self->states, i)->has_in_progress_alternatives = false;
   }
@@ -5243,11 +5250,13 @@ static inline bool ts_query_cursor__advance(
           else {
             if (step->depth == PATTERN_DONE_MARKER && state->start_depth == self->depth) {
               state->did_leave_root = array_get(&self->query->patterns, state->pattern_index)->has_single_root;
+              self->did_change_states = true;
             }
             if (deleted_count > 0) *array_get(&self->states, i - deleted_count) = *state;
           }
         }
         self->states.size -= deleted_count;
+        if (deleted_count > 0) self->did_change_states = true;
       }
 
       // Leave this node by stepping to its next sibling or to its parent.
@@ -5466,10 +5475,12 @@ static inline bool ts_query_cursor__advance(
                 state->capture_list_id
               );
               array_erase(&self->states, j);
+              self->did_change_states = true;
               j--;
             }
             continue;
           }
+          self->did_change_states = true;
 
           // Some patterns can match their root node in multiple ways, capturing different
           // children. If this pattern step could match later children within the same
@@ -5546,7 +5557,7 @@ static inline bool ts_query_cursor__advance(
           copy_count += step_count - 1;
         }
 
-        if (ts_query_cursor__finish_states(self)) did_match = true;
+        if (self->did_change_states && ts_query_cursor__finish_states(self)) did_match = true;
       }
 
       did_match |= ts_query_cursor__finish_atoms(self, node, atoms, stop_on_definite_step);
@@ -5656,6 +5667,7 @@ void ts_query_cursor_remove_match(
         state->capture_list_id
       );
       array_erase(&self->states, i);
+      self->did_change_states = true;
       return;
     }
   }
@@ -5793,6 +5805,7 @@ static bool ts_query_cursor__next_capture(
         array_get(&self->states, first_unfinished_state_index)->capture_list_id
       );
       array_erase(&self->states, first_unfinished_state_index);
+      self->did_change_states = true;
     }
 
     // If there are no finished matches that are ready to be returned, then
