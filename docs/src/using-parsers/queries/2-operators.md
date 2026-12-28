@@ -55,6 +55,10 @@ a string argument if one was present:
   arguments: (arguments (string)? @the-string-arg))
 ```
 
+The repetitions of a pattern must directly follow each other, without other nodes between them, not even anonymous ones.
+So `(array (number)+ @n)` matches the numbers in `[1, 2, 3]` one at a time, because there are commas between them.
+To match them together, include the commas in the pattern, as in the example for groups below.
+
 ## Grouping Sibling Nodes
 
 You can also use parentheses for grouping a sequence of _sibling_ nodes. For example, this pattern would match a comment
@@ -76,6 +80,13 @@ pattern would match a comma-separated series of numbers:
   ("," (number))*
 )
 ```
+
+Every part of a group has to match, unless the part itself is optional. So `((comment)+ (function_declaration))?` matches
+comments that are followed by a function declaration, or nothing. It does not match comments alone.
+
+A capture or field name on a group applies to the first node that the group matches. If the group begins with an optional
+pattern that matches nothing, that is the first node after it. If the group begins with a repetition, or is repeated
+itself, the capture or field applies to the first node of every repetition.
 
 ## Alternations
 
@@ -173,6 +184,15 @@ cases work:
 ; Regex equivalent: [ab]
 ```
 
+A capture or field name on an alternation applies to whichever branch matches, in the same way as it does for a group.
+A branch that can match nothing, such as `(comment)*` or a group with only predicates, makes the whole alternation optional.
+
+## Longest Matches
+
+When optional and repeated patterns allow several matches, a query only returns the longest ones. A match is left out if
+all of its captures are also part of a longer match. For example, `(comment)+ @comment` returns three comments in a row
+as one match, and does not return shorter ones for the same comments.
+
 ## Anchors
 
 The anchor operator, `.`, is used to constrain the ways in which child patterns are matched. It has different behaviors
@@ -209,7 +229,8 @@ The pattern below, given a long dotted name like `a.b.c.d`, will only match pair
 
 Without the anchor, non-consecutive pairs like `a, c` and `b, d` would also be matched.
 
-The restrictions placed on a pattern by an anchor operator ignore anonymous nodes.
+The restrictions placed on a pattern by an anchor operator ignore anonymous nodes. The exception is an anchor after a
+bare `_`, which can match an anonymous node itself. The next node must then follow directly.
 
 ### Anchors with Quantifiers and Groups
 
@@ -218,7 +239,7 @@ anchor sits _between two patterns_ or _at the edge of a parent node_.
 
 An anchor _between two child patterns_ constrains the two matched nodes to be immediate siblings.
 If one of those patterns is a quantifier that matches zero nodes, there is no node on that side,
-so the anchor imposes no constraint. For example, given
+so the anchor imposes no constraint on it. For example, given
 
 ```query
 (translation_unit (comment)* @doc . (function_definition) @function)
@@ -239,6 +260,10 @@ nearest node that the pattern _does_ match. For example, given
 the trailing anchor requires the last matched node to be the parent's last named child: when a
 `preproc_else` is present it must be last. When it is absent, the last `preproc_def` must be last.
 
+If the pattern matches no children at all, then an anchor on one side has no effect. With anchors on both
+sides, and between all child patterns, the node must have no named children. So `(array . (number)? .)`
+matches an empty array and an array with a single number, but no other arrays.
+
 Similarly, if an optionally quantified node is anchored between two siblings and matches zero nodes,
 both sibling anchors collapse into one, constraining the outer nodes together. For example, given
 
@@ -252,7 +277,10 @@ both sibling anchors collapse into one, constraining the outer nodes together. F
 ```
 
 If there are no comments, `(declaration)` and `(function_definition)` must be immediate siblings
-in order for the query to match.
+in order for the query to match. If only one of the two anchors were there, then the outer nodes would
+only be constrained when there are comments.
+
+Predicates match no nodes, so an anchor next to a predicate applies to the patterns around it.
 
 An anchor may not appear at the first or last position inside a group `(...)` or an alternation
 `[...]`. A group or alternation is not a node, so it has no first or last child to anchor against,
