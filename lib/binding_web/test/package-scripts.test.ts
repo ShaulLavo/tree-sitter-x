@@ -24,6 +24,30 @@ function run(script: string, cwd: string) {
   return spawnSync(process.execPath, [script], { cwd, encoding: 'utf8', timeout: 20_000 });
 }
 
+it('rejects incomplete three-engine benchmark cycles before building the grammar', () => {
+  const result = spawnSync(process.execPath, [
+    join(web, 'script/bench-lezer.mjs'), '--baseline', '.', '--rounds', '4',
+  ], { cwd: scratch, encoding: 'utf8', timeout: 20_000 });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('positive multiple of 6 rounds');
+});
+
+// The baseline differs from this build only in its Wasm, which cannot compile.
+// Results for it would come from another engine's runtime.
+it.each([{ mode: 'warm', flags: [] }, { mode: 'cold', flags: ['--cold'] }])(
+  'loads the baseline runtime in a $mode benchmark with identical JavaScript', ({ flags }) => {
+    for (const file of ['package.json', 'web-tree-sitter.js']) cpSync(join(web, file), join(scratch, file));
+    writeFileSync(join(scratch, 'web-tree-sitter.wasm'), 'invalid wasm');
+    const result = spawnSync(process.execPath, [
+      'script/bench-lezer.mjs', '--baseline', scratch,
+      '--grammar', '../../target/release/tree-sitter-typescript.wasm',
+      '--corpus', 'repeated', '--units', '1024', '--edits', '1', ...flags,
+    ], { cwd: web, encoding: 'utf8', timeout: 60_000 });
+    expect(result.stderr).toContain('WebAssembly.compile(): expected magic word');
+    expect(result.stdout).toBe('');
+    expect(result.status).toBe(1);
+  }, 60_000);
+
 describe('web bundle subprocess', () => {
   it('fails when the real bundler cannot resolve its entry point', () => {
     const result = run(join(web, 'script/build.ts'), scratch);
@@ -49,7 +73,7 @@ function setTime(file: string, time: Date) {
 
 function fixture() {
   const pkg = join(scratch, 'lib/binding_web');
-  for (const relative of ['src', 'script', 'tsconfig.json', 'package.json', 'bun.lock', 'lib/tree-sitter.c', 'lib/exports.txt', 'lib/extra-exports.txt', 'lib/wasm-memory.d.ts', 'lib/web-tree-sitter.d.ts', '../src', '../include', '../../crates/xtask/src/build_wasm.rs', '../../crates/loader/wasi-sdk-version', '../../crates/loader/binaryen-version']) {
+  for (const relative of ['src', 'script', 'tsconfig.json', 'package.json', 'bun.lock', 'lib/tree-sitter.c', 'lib/wasm-allocator.c', 'lib/exports.txt', 'lib/extra-exports.txt', 'lib/wasm-memory.d.ts', 'lib/web-tree-sitter.d.ts', '../src', '../include', '../../crates/xtask/src/build_wasm.rs', '../../crates/loader/wasi-sdk-version', '../../crates/loader/binaryen-version']) {
     const target = join(pkg, relative);
     mkdirSync(dirname(target), { recursive: true });
     cpSync(join(web, relative), target, { recursive: true });

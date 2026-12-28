@@ -23,45 +23,26 @@ typedef struct {
 #define TS_MAX_INLINE_TREE_LENGTH UINT8_MAX
 #define TS_MAX_TREE_POOL_SIZE 32
 
+// Both stack-pop paths reserve storage in whole subtree slots. A partial
+// slot would cause a second allocation on every reduction.
+_Static_assert(sizeof(SubtreeHeapData) % sizeof(Subtree) == 0, "heap data occupies whole slots");
+_Static_assert(TREE_SITTER_SERIALIZATION_BUFFER_SIZE <= UINT16_MAX, "scanner length fits");
+
 // ExternalScannerState
 
-void ts_external_scanner_state_init(ExternalScannerState *self, const char *data, uint32_t length) {
-  self->length = length;
-  if (length > sizeof(self->short_data)) {
-    self->long_data = ts_malloc(length);
-    memcpy(self->long_data, data, length);
-  } else {
-    memcpy(self->short_data, data, length);
+void ts_external_scanner_state_init(SubtreeHeapData *leaf, const char *data, uint32_t length) {
+  ts_assert(length <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE);
+  leaf->scanner_state_length = (uint16_t)length;
+  if (length <= sizeof(leaf->short_scanner_state)) {
+    memcpy(leaf->short_scanner_state, data, length);
+    return;
   }
+  leaf->long_scanner_state = ts_malloc(length);
+  memcpy(leaf->long_scanner_state, data, length);
 }
 
-ExternalScannerState ts_external_scanner_state_copy(const ExternalScannerState *self) {
-  ExternalScannerState result = *self;
-  if (self->length > sizeof(self->short_data)) {
-    result.long_data = ts_malloc(self->length);
-    memcpy(result.long_data, self->long_data, self->length);
-  }
-  return result;
-}
-
-void ts_external_scanner_state_delete(ExternalScannerState *self) {
-  if (self->length > sizeof(self->short_data)) {
-    ts_free(self->long_data);
-  }
-}
-
-const char *ts_external_scanner_state_data(const ExternalScannerState *self) {
-  if (self->length > sizeof(self->short_data)) {
-    return self->long_data;
-  } else {
-    return self->short_data;
-  }
-}
-
-bool ts_external_scanner_state_eq(const ExternalScannerState *self, const char *buffer, uint32_t length) {
-  return
-    self->length == length &&
-    memcmp(ts_external_scanner_state_data(self), buffer, length) == 0;
+bool ts_external_scanner_state_eq(ExternalScannerState state, const char *buffer, uint32_t length) {
+  return state.length == length && (!length || !memcmp(state.data, buffer, length));
 }
 
 // SubtreeArray
@@ -253,7 +234,8 @@ Subtree ts_subtree_new_leaf(
       .depends_on_column = depends_on_column,
       .is_missing = is_missing,
       .is_keyword = is_keyword,
-      {{.first_leaf = {.symbol = 0, .parse_state = 0}}}
+      .production_id = 0,
+      .first_leaf = {.symbol = 0, .parse_state = 0},
     };
     return (Subtree) {.ptr = data};
   }
@@ -303,10 +285,8 @@ MutableSubtree ts_subtree_clone(Subtree self) {
     for (uint32_t i = 0; i < self.ptr->child_count; i++) {
       ts_subtree_retain(new_children[i]);
     }
-  } else if (self.ptr->has_external_tokens) {
-    result->external_scanner_state = ts_external_scanner_state_copy(
-      &self.ptr->external_scanner_state
-    );
+  } else if (self.ptr->has_external_tokens && self.ptr->scanner_state_length > sizeof(self.ptr->short_scanner_state)) {
+    ts_external_scanner_state_init(result, self.ptr->long_scanner_state, self.ptr->scanner_state_length);
   }
   result->ref_count = 1;
   return (MutableSubtree) {.ptr = result};
@@ -323,6 +303,48 @@ MutableSubtree ts_subtree_make_mut(SubtreePool *pool, Subtree self) {
   MutableSubtree result = ts_subtree_clone(self);
   ts_subtree_release(pool, self);
   return result;
+}
+
+// Balancing a long list repeatedly combines two hidden repetitions.
+// Neither child contributes a visible wrapper, field or alias. Summarize
+// the pair directly while preserving scanner, lookahead and error data.
+static bool ts_subtree__combine_repetitions(MutableSubtree tree) {
+  SubtreeHeapData *out = tree.ptr;
+  if (out->child_count != 2 || out->production_id || out->visible || out->named) return false;
+  if (out->symbol == ts_builtin_sym_error_repeat || out->symbol == ts_builtin_sym_error) return false;
+  const Subtree *items = ts_subtree_children(tree);
+  if (!ts_subtree_child_count(items[0]) || !ts_subtree_child_count(items[1])) return false;
+  const SubtreeHeapData *left = items[0].ptr, *right = items[1].ptr;
+  if (left->symbol != out->symbol || right->symbol != out->symbol) return false;
+
+  Length tail = length_add(right->padding, right->size);
+  out->padding = left->padding;
+  out->size = length_add(left->size, tail);
+  out->lookahead_bytes = right->lookahead_bytes;
+  if (left->lookahead_bytes > tail.bytes && left->lookahead_bytes - tail.bytes > out->lookahead_bytes) {
+    out->lookahead_bytes = left->lookahead_bytes - tail.bytes;
+  }
+  out->first_leaf = left->first_leaf;
+  out->error_cost = left->error_cost + right->error_cost;
+  out->dynamic_precedence = left->dynamic_precedence + right->dynamic_precedence;
+  out->has_external_tokens = left->has_external_tokens || right->has_external_tokens;
+  out->has_external_scanner_state_change =
+    left->has_external_scanner_state_change || right->has_external_scanner_state_change;
+  out->depends_on_column = left->depends_on_column || (!left->size.extent.row && right->depends_on_column);
+  out->fragile_left |= left->fragile_left;
+  out->fragile_right |= right->fragile_right;
+  out->visible_descendant_count = left->visible_descendant_count + right->visible_descendant_count;
+  out->visible_child_count = left->visible_child_count + right->visible_child_count;
+  out->named_child_count = left->named_child_count + right->named_child_count;
+  out->repeat_depth = 1 + (left->repeat_depth > right->repeat_depth ? left->repeat_depth : right->repeat_depth);
+  return true;
+}
+
+static inline void ts_subtree__summarize_rotation(
+  MutableSubtree tree, const TSLanguage *language, const IncludedText *included, Length position
+) {
+  if (ts_subtree__combine_repetitions(tree)) return;
+  ts_subtree_summarize_children(tree, language, included, position);
 }
 
 void ts_subtree_compress(
@@ -382,7 +404,7 @@ void ts_subtree_compress(
         grandchild_position = length_add(grandchild_position, ts_subtree_total_size(siblings[j]));
       }
     }
-    ts_subtree_summarize_children(grandchild, language, included, grandchild_position);
+    ts_subtree__summarize_rotation(grandchild, language, included, grandchild_position);
     // `grandchild` now starts at its new first child, so its parse state is the state before that
     // child, unless it has none. A node's parse state is the state before it. A leaf's is the state
     // it was lexed in, which can come from another parse when the leaf was reused, so then
@@ -393,11 +415,11 @@ void ts_subtree_compress(
         ? ts_subtree_parse_state(first_child)
         : TS_TREE_STATE_NONE;
     }
-    ts_subtree_summarize_children(child, language, included, position);
+    ts_subtree__summarize_rotation(child, language, included, position);
     // Before the last step, `tree` is the next step's `child`, which that step summarizes after
     // its last child.
     if (stack->size == initial_stack_size) {
-      ts_subtree_summarize_children(tree, language, included, position);
+      ts_subtree__summarize_rotation(tree, language, included, position);
     }
   }
 }
@@ -636,11 +658,8 @@ static inline MutableSubtree ts_subtree__new_node(
     .fragile_left = fragile,
     .fragile_right = fragile,
     .is_keyword = false,
-    {{
-      .visible_descendant_count = 0,
-      .production_id = production_id,
-      .first_leaf = {.symbol = 0, .parse_state = 0},
-    }}
+    .production_id = production_id,
+    .first_leaf = {.symbol = 0, .parse_state = 0},
   };
   return (MutableSubtree) {.ptr = data};
 }
@@ -742,8 +761,8 @@ void ts_subtree_release(SubtreePool *pool, Subtree self) {
       }
       ts_free(children);
     } else {
-      if (tree.ptr->has_external_tokens) {
-        ts_external_scanner_state_delete(&tree.ptr->external_scanner_state);
+      if (tree.ptr->has_external_tokens && tree.ptr->scanner_state_length > sizeof(tree.ptr->short_scanner_state)) {
+        ts_free(tree.ptr->long_scanner_state);
       }
       ts_subtree_pool_free(pool, tree.ptr);
     }
@@ -1307,26 +1326,18 @@ void ts_subtree_print_dot_graph(Subtree self, const TSLanguage *language, FILE *
   fprintf(f, "}\n");
 }
 
-const ExternalScannerState *ts_subtree_external_scanner_state(Subtree self) {
-  static const ExternalScannerState empty_state = {{.short_data = {0}}, .length = 0};
-  if (
-    self.ptr &&
-    !self.data.is_inline &&
-    self.ptr->has_external_tokens &&
-    self.ptr->child_count == 0
-  ) {
-    return &self.ptr->external_scanner_state;
-  } else {
-    return &empty_state;
+ExternalScannerState ts_subtree_external_scanner_state(Subtree self) {
+  if (!self.ptr || self.data.is_inline || !self.ptr->has_external_tokens || self.ptr->child_count) {
+    return (ExternalScannerState) {NULL, 0};
   }
+  uint32_t length = self.ptr->scanner_state_length;
+  const char *data = length <= sizeof(self.ptr->short_scanner_state)
+    ? self.ptr->short_scanner_state : self.ptr->long_scanner_state;
+  return (ExternalScannerState) {data, length};
 }
 
 bool ts_subtree_external_scanner_state_eq(Subtree self, Subtree other) {
-  const ExternalScannerState *state_self = ts_subtree_external_scanner_state(self);
-  const ExternalScannerState *state_other = ts_subtree_external_scanner_state(other);
-  return ts_external_scanner_state_eq(
-    state_self,
-    ts_external_scanner_state_data(state_other),
-    state_other->length
-  );
+  if (self.ptr == other.ptr) return true;
+  ExternalScannerState rhs = ts_subtree_external_scanner_state(other);
+  return ts_external_scanner_state_eq(ts_subtree_external_scanner_state(self), rhs.data, rhs.length);
 }

@@ -144,6 +144,21 @@ describe.each(modes)('%s heap', (mode) => {
     }
   });
 
+  it('does not consume pages grown independently by an extension', async () => {
+    const { module, memory } = await runtime();
+    const small = module._malloc(32) >>> 0;
+    module.HEAPU8[small] = 0x2a;
+    const start = memory.grow(2) * 65536;
+    const end = start + 2 * 65536;
+    module.HEAPU8.fill(0x7f, start, end);
+    const moved = module._realloc(small, 256 * 1024) >>> 0;
+    expect(moved).toBeGreaterThanOrEqual(end);
+    expect(module.HEAPU8[moved]).toBe(0x2a);
+    module.HEAPU8.fill(0x42, moved, moved + 256 * 1024);
+    module._free(moved);
+    expect(module.HEAPU8.subarray(start, end).every(byte => byte === 0x7f)).toBe(true);
+  });
+
   it('supports the full Wasm32 limit with a small initial buffer', async () => {
     const { module, memory } = await runtime();
     const initial = module.HEAPU8.byteLength;

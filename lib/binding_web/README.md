@@ -26,7 +26,7 @@ Parser.init().then(() => {
 });
 ```
 
-The package includes `web-tree-sitter.wasm`. Browser bundles must serve that asset alongside the runtime or pass its bytes to `Parser.init({ wasmBinary })`.
+The package includes `web-tree-sitter.wasm`. Deploy the JavaScript and runtime Wasm from the same build. Browser bundles must serve that asset alongside the runtime or pass its bytes to `Parser.init({ wasmBinary })`.
 
 Import `@shaulavo/web-tree-sitter-x/debug` for the build with debug symbols and assertions.
 
@@ -173,6 +173,16 @@ npx tree-sitter build --wasm node_modules/tree-sitter-javascript
 ```
 
 If everything is fine, file `tree-sitter-javascript.wasm` should be generated in current directory.
+
+The Tree-sitter-X generator packs large grammar tables in single-threaded Wasm
+builds. Run the fork's `tree-sitter generate src/grammar.json` in the grammar
+directory before `tree-sitter build --wasm` to get the smaller file. Building
+from an older `parser.c` keeps its original table encoding. Both forms load
+through `Language.load`. Regenerating a grammar can renumber parse states, so
+use the same grammar build when comparing numeric state IDs.
+
+See the [TypeScript benchmark](https://github.com/ShaulLavo/tree-sitter-x/blob/master/lib/binding_web/bench-lezer.md)
+for transfer sizes and timings using the public package.
 
 ### Wasm compatibility
 

@@ -178,6 +178,7 @@ pub fn build_tables(
         &token_conflict_map,
         &lex_tables.tokens_lexed_with_separators,
     );
+    parse_table.group_sparse_states();
     parse_table
         .action_lists
         .canonicalize(&mut parse_table.states);

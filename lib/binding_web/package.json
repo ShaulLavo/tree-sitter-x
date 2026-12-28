@@ -72,11 +72,17 @@
   ],
   "devDependencies": {
     "@eslint/js": "^9.39.1",
+    "@lezer/common": "1.5.7",
+    "@lezer/highlight": "1.2.5",
+    "@lezer/javascript": "1.5.7",
+    "@lezer/lr": "1.4.13",
     "@types/node": "^26.6.6",
     "@vitest/coverage-v8": "^5.0.3",
     "dts-buddy": "^0.8.3",
     "esbuild": "^0.28.2",
     "eslint": "^10.14.0",
+    "playwright-core": "1.66.1",
+    "tree-sitter-typescript": "0.23.2",
     "tsx": "^4.23.15",
     "typescript": "^5.7.3",
     "typescript-eslint": "^8.72.2",
@@ -85,6 +91,7 @@
     "web-tree-sitter-upstream": "file:test/vendor/upstream-ref"
   },
   "scripts": {
+    "bench:lezer": "node script/bench-lezer.mjs",
     "build:ts": "tsc -b . && node script/build.ts",
     "build:wasm": "cd ../../ && cargo xtask build-wasm",
     "build:wasm:debug": "cd ../../ && cargo xtask build-wasm --debug",

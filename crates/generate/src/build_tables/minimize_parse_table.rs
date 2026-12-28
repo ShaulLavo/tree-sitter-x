@@ -1309,24 +1309,6 @@ impl Minimizer<'_> {
             -((state.terminal_entries.len() + state.nonterminal_entries.len()) as i64)
         });
 
-        // Get the inverse mapping
-        let mut new_ids_by_old_id = vec![0; old_ids_by_new_id.len()];
-        for (id, old_id) in old_ids_by_new_id.iter().enumerate() {
-            new_ids_by_old_id[*old_id] = id as u32;
-        }
-
-        // Reorder the parse states and update their references to reflect
-        // the new ordering.
-        self.parse_table.states = old_ids_by_new_id
-            .iter()
-            .map(|old_id| {
-                let mut state = ParseState::default();
-                mem::swap(&mut state, &mut self.parse_table.states[*old_id]);
-                state.update_nonterminal_references(|id, _| new_ids_by_old_id[id as usize]);
-                state
-            })
-            .collect();
-        self.parse_table
-            .remap_terminal_references(|id| new_ids_by_old_id[id as usize]);
+        self.parse_table.reorder_states(&old_ids_by_new_id);
     }
 }

@@ -88,7 +88,7 @@ static void ts_lexer__clear_chunk(Lexer *self) {
 static void ts_lexer__update_fast_advance_limit(Lexer *self) {
   if (
     self->chunk &&
-    self->input.encoding == TSInputEncodingUTF8 &&
+    (self->input.encoding == TSInputEncodingUTF8 || self->input.encoding == TSInputEncodingUTF16LE) &&
     self->current_included_range_index < self->included_range_count
   ) {
     uint32_t range_end = self->included_ranges[self->current_included_range_index].end_byte;
@@ -137,10 +137,13 @@ static void ts_lexer__get_lookahead(Lexer *self) {
     return;
   }
 
-  TSDecodeFunction decode =
-    self->input.encoding == TSInputEncodingUTF8    ? ts_decode_utf8     :
-    self->input.encoding == TSInputEncodingUTF16LE ? ts_decode_utf16_le :
-    self->input.encoding == TSInputEncodingUTF16BE ? ts_decode_utf16_be : self->input.decode;
+  TSDecodeFunction decode;
+  switch (self->input.encoding) {
+    case TSInputEncodingUTF8: decode = ts_decode_utf8; break;
+    case TSInputEncodingUTF16LE: decode = ts_decode_utf16_le; break;
+    case TSInputEncodingUTF16BE: decode = ts_decode_utf16_be; break;
+    default: decode = self->input.decode; break;
+  }
 
   self->lookahead_size = decode(chunk, size, &self->data.lookahead);
 
@@ -305,11 +308,41 @@ static void ts_lexer__advance(TSLexer *_self, bool skip) {
   ts_lexer__do_advance(self, skip);
 }
 
+// A UTF-16 step can retain its width when both characters fit in one
+// code unit. Surrogate pairs and partial chunks use the normal decoder.
+// Read individual bytes because a callback may supply unaligned data.
+static void ts_lexer__advance_utf16_le(TSLexer *_self, bool skip) {
+  Lexer *self = (Lexer *)_self;
+  if (!self->chunk) return;
+  uint32_t position = self->current_position.bytes;
+  if (
+    self->lookahead_size != 2 || self->data.lookahead == '\n' ||
+    self->data.lookahead == BYTE_ORDER_MARK || position >= self->fast_advance_limit ||
+    self->fast_advance_limit - position < 4
+  ) {
+    ts_lexer__do_advance(self, skip);
+    return;
+  }
+
+  const uint8_t *next = (const uint8_t *)self->chunk + (position - self->chunk_start) + 2;
+  uint16_t c = (uint16_t)(next[0] | ((uint16_t)next[1] << 8));
+  if (U16_IS_LEAD(c)) {
+    ts_lexer__do_advance(self, skip);
+    return;
+  }
+  ts_lexer__increment_column_data(self);
+  self->current_position.bytes += 2;
+  self->current_position.extent.column += 2;
+  if (skip) self->token_start_position = self->current_position;
+  self->data.lookahead = c;
+}
+
 /// `ts_lexer__advance`, logging each character first.
 static void ts_lexer__advance_logged(TSLexer *_self, bool skip) {
   Lexer *self = (Lexer *)_self;
-  if (self->chunk) ts_lexer__log_advance(self, skip);
-  ts_lexer__advance(_self, skip);
+  if (!self->chunk) return;
+  ts_lexer__log_advance(self, skip);
+  ts_lexer__do_advance(self, skip);
 }
 
 // Mark that a token match has completed. This can be called multiple
@@ -434,13 +467,20 @@ void ts_lexer_delete(Lexer *self) {
   ts_free(self->excluded_before);
 }
 
+static void ts_lexer__select_advance(Lexer *self) {
+  self->data.advance = ts_lexer__advance;
+  if (self->input.encoding == TSInputEncodingUTF16LE) self->data.advance = ts_lexer__advance_utf16_le;
+  if (self->logger.log) self->data.advance = ts_lexer__advance_logged;
+}
+
 void ts_lexer_set_logger(Lexer *self, TSLogger logger) {
   self->logger = logger;
-  self->data.advance = logger.log ? ts_lexer__advance_logged : ts_lexer__advance;
+  ts_lexer__select_advance(self);
 }
 
 void ts_lexer_set_input(Lexer *self, TSInput input) {
   self->input = input;
+  ts_lexer__select_advance(self);
   ts_lexer__clear_chunk(self);
   ts_lexer__invalidate_column_data(self);
   ts_lexer_goto(self, self->current_position);

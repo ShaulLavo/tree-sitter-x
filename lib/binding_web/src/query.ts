@@ -204,6 +204,8 @@ interface CaptureItem {
   emitted?: boolean;
 }
 
+type QueryMode = 'matches' | 'captures' | 'captureRanges';
+
 type CaptureSegments = readonly (readonly CaptureItem[])[];
 
 /**
@@ -213,7 +215,8 @@ type CaptureSegments = readonly (readonly CaptureItem[])[];
  * condition. This is used in the built-in `eq?`, `match?`, and `any-of?`
  * predicates.
  */
-export type TextPredicate = (segments: CaptureSegments, readText: (node: Node) => string) => boolean;
+export type TextPredicate = ((segments: CaptureSegments, readText: (node: Node) => string) => boolean)
+  & { test?: TextTest };
 
 const CAPTURE_PACKET_TAG_SINGLE = 0;
 const CAPTURE_PACKET_TAG_CHUNK = 1;
@@ -397,6 +400,17 @@ function acceptsRangeMatch(
   return true;
 }
 
+function acceptsSingleCapture(
+  predicates: TextPredicate[], name: string, node: Node, readText: (node: Node) => string,
+): boolean {
+  for (const predicate of predicates) {
+    const test = predicate.test;
+    if (test && !(test.name === name ? test.accepts(readText(node)) : test.absent)) return false;
+    if (!test && !predicate([[{ name, node }]], readText)) return false;
+  }
+  return true;
+}
+
 function createQueryTextReader(): (node: Node) => string {
   const texts = new Map<number, string>();
   return (node) => {
@@ -505,62 +519,30 @@ function evalCaptureEquality(
   return matchAll;
 }
 
-function evalLiteralEquality(
-  segments: CaptureSegments,
-  captureName: string,
-  stringValue: string,
-  isPositive: boolean,
-  matchAll: boolean,
-  readText: (node: Node) => string,
-): boolean {
-  for (const segment of segments) {
-    for (const c of segment) {
-      if (c.name !== captureName) continue;
-      const matched = (readText(c.node) === stringValue) === isPositive;
-      if (matchAll && !matched) return false;
-      if (!matchAll && matched) return true;
-    }
-  }
-  return matchAll;
+interface TextTest {
+  name: string;
+  accepts: (text: string) => boolean;
+  all: boolean;
+  absent: boolean;
 }
 
-function evalRegexPredicate(
-  segments: CaptureSegments,
-  captureName: string,
-  regex: RegExp,
-  isPositive: boolean,
-  matchAll: boolean,
-  readText: (node: Node) => string,
-): boolean {
-  let sawCapture = false;
+function evaluateTextTest(test: TextTest, segments: CaptureSegments, readText: (node: Node) => string) {
+  let seen = false;
   for (const segment of segments) {
-    for (const c of segment) {
-      if (c.name !== captureName) continue;
-      sawCapture = true;
-      const matched = regex.test(readText(c.node)) === isPositive;
-      if (matchAll && !matched) return false;
-      if (!matchAll && matched) return true;
+    for (const capture of segment) {
+      if (capture.name !== test.name) continue;
+      seen = true;
+      if (test.accepts(readText(capture.node)) !== test.all) return !test.all;
     }
   }
-  return sawCapture ? matchAll : !isPositive;
+  return seen ? test.all : test.absent;
 }
 
-function evalAnyOfPredicate(
-  segments: CaptureSegments,
-  captureName: string,
-  values: Set<string>,
-  isPositive: boolean,
-  readText: (node: Node) => string,
-): boolean {
-  let sawCapture = false;
-  for (const segment of segments) {
-    for (const c of segment) {
-      if (c.name !== captureName) continue;
-      sawCapture = true;
-      if (values.has(readText(c.node)) !== isPositive) return false;
-    }
-  }
-  return sawCapture || !isPositive;
+// Keep the scalar test for range packets that contain just one capture.
+function textPredicate(test: TextTest): TextPredicate {
+  const predicate: TextPredicate = (segments, readText) => evaluateTextTest(test, segments, readText);
+  predicate.test = test;
+  return predicate;
 }
 
 /**
@@ -596,9 +578,10 @@ function parseAnyPredicate(
   } else {
     const captureName = steps[1].name;
     const stringValue = steps[2].value;
-    textPredicates[index].push((captures, readText) =>
-      evalLiteralEquality(captures, captureName, stringValue, isPositive, matchAll, readText)
-    );
+    textPredicates[index].push(textPredicate({
+      name: captureName, accepts: text => (text === stringValue) === isPositive,
+      all: matchAll, absent: matchAll,
+    }));
   }
 }
 
@@ -633,9 +616,10 @@ function parseMatchPredicate(
   const matchAll = !operator.startsWith('any-');
   const captureName = steps[1].name;
   const regex = new RegExp(steps[2].value);
-  textPredicates[index].push((captures, readText) =>
-    evalRegexPredicate(captures, captureName, regex, isPositive, matchAll, readText)
-  );
+  textPredicates[index].push(textPredicate({
+    name: captureName, accepts: text => regex.test(text) === isPositive,
+    all: matchAll, absent: !isPositive,
+  }));
 }
 
 /**
@@ -670,9 +654,10 @@ function parseAnyOfPredicate(
   }
   const values = new Set(stringSteps.map((s) => s.value));
 
-  textPredicates[index].push((captures, readText) =>
-    evalAnyOfPredicate(captures, captureName, values, isPositive, readText)
-  );
+  textPredicates[index].push(textPredicate({
+    name: captureName, accepts: text => values.has(text) === isPositive,
+    all: true, absent: !isPositive,
+  }));
 }
 
 /**
@@ -1070,17 +1055,7 @@ export class Query {
     node: Node,
     options: QueryOptions = {}
   ): QueryMatch[] {
-    return withQueryCursor(C, this[0], node.tree[0], options.progressCallback ?? null,
-      () => this.matchesWithCursor(node, options));
-  }
-
-  private matchesWithCursor(node: Node, options: QueryOptions): QueryMatch[] {
-    const [rawCount, startAddress] = this.execute(node, options);
-    try {
-      return this.readMatches(node, rawCount, startAddress);
-    } finally {
-      C._free(startAddress);
-    }
+    return this.run(node, options, 'matches', (count, address) => this.readMatches(node, count, address));
   }
 
   private readMatches(node: Node, rawCount: number, startAddress: number): QueryMatch[] {
@@ -1100,31 +1075,23 @@ export class Query {
       const captures = new Array<QueryCapture>(captureCount);
       for (let j = 0; j < captureCount; j++) {
         const captureIndex = heap32[word];
-        const capturedNode = new Node(INTERNAL, {
-          id: heap32[word + 1],
-          tree,
-          startIndex: heap32[word + 2],
-          startPosition: { row: heap32[word + 3], column: heap32[word + 4] },
-          other: heap32[word + 5],
-        });
+        const capturedNode = readNodeFromHeap(heap32, word + 1, tree);
         word += 6;
         captures[j] = { patternIndex, name: captureNames[captureIndex], node: capturedNode };
       }
 
       const predicates = this.textPredicates[patternIndex];
       singleSegment[0] = captures;
-      if (predicates.length === 0 || predicates.every((p) => p(singleSegment, readText))) {
-        if (predicates.length > 0) heap32 = C.HEAP32;
-        result[filteredCount++] = {
-          patternIndex,
-          captures,
-          setProperties: this.setProperties[patternIndex],
-          assertedProperties: this.assertedProperties[patternIndex],
-          refutedProperties: this.refutedProperties[patternIndex],
-        };
-      } else {
-        heap32 = C.HEAP32;
-      }
+      const accepted = !predicates.length || predicates.every(p => p(singleSegment, readText));
+      if (predicates.length) heap32 = C.HEAP32;
+      if (!accepted) continue;
+      result[filteredCount++] = {
+        patternIndex,
+        captures,
+        setProperties: this.setProperties[patternIndex],
+        assertedProperties: this.assertedProperties[patternIndex],
+        refutedProperties: this.refutedProperties[patternIndex],
+      };
     }
     result.length = filteredCount;
 
@@ -1137,48 +1104,69 @@ export class Query {
    * execution options have the same meaning as in `matches`.
    */
   captureRanges(node: Node, options: QueryOptions = {}): QueryCaptureRange[] {
-    return withQueryCursor(C, this[0], node.tree[0], options.progressCallback ?? null,
-      () => this.captureRangesWithCursor(node, options));
-  }
-
-  private captureRangesWithCursor(node: Node, options: QueryOptions): QueryCaptureRange[] {
-    const [rawCount, startAddress] = this.execute(node, options, 'captureRanges');
-    try {
-      return this.readCaptureRanges(node, rawCount, startAddress);
-    } finally {
-      C._free(startAddress);
-    }
+    return this.run(node, options, 'captureRanges', (count, address) => this.readCaptureRanges(node, count, address));
   }
 
   private readCaptureRanges(node: Node, rawCount: number, startAddress: number): QueryCaptureRange[] {
-    const result: QueryCaptureRange[] = [];
+    const result = new Array<QueryCaptureRange>(rawCount);
+    let count = 0;
     const scratch: QueryCapture[] = [];
     const scratchPool: RangeScratchEntry[] = [];
     const singleSegment: [readonly CaptureItem[]] = [scratch];
     const captureNames = this.captureNames;
     const tree = node.tree;
     let texts: Map<number, string> | null = null;
-    const readRangeText = (n: Node) => {
-      const rangeNode = n as unknown as RangeNode;
+    let lastId = -1;
+    let lastText = '';
+    const readText = (id: number, start: number, end: number, row: number, column: number) => {
+      if (id === lastId) return lastText;
       texts ??= new Map();
-      const cached = texts.get(rangeNode.id);
-      if (cached !== undefined) return cached;
-      const point = { row: rangeNode.startPosition.row, column: rangeNode.startPosition.column };
-      const text = getText(tree, rangeNode.startIndex, rangeNode.endIndex, point);
-      texts.set(rangeNode.id, text);
-      return text;
+      const cached = texts.get(id);
+      lastId = id;
+      lastText = cached ?? getText(tree, start, end, { row, column });
+      if (cached === undefined) texts.set(id, lastText);
+      return lastText;
+    };
+    const readRangeText = (n: Node) => {
+      const range = n as unknown as RangeNode;
+      return readText(range.id, range.startIndex, range.endIndex, range.startPosition.row, range.startPosition.column);
     };
     let heapU32 = C.HEAPU32;
     let word = startAddress >>> 2;
     for (let i = 0; i < rawCount; i++) {
-      const patternIndex = heapU32[word];
+      const header = heapU32[word];
+      const patternIndex = header & 0xffff;
+      const single = header >>> 16;
+      if (single) {
+        result[count++] = {
+          patternIndex,
+          name: captureNames[single - 1],
+          startIndex: heapU32[word + 1],
+          endIndex: heapU32[word + 2],
+          setProperties: this.setProperties[patternIndex],
+          assertedProperties: this.assertedProperties[patternIndex],
+          refutedProperties: this.refutedProperties[patternIndex],
+        };
+        word += 3;
+        continue;
+      }
       const captureCount = heapU32[word + 1];
       word += 2;
       const capturesWord = word;
       word += captureCount * 6;
 
       const predicates = this.textPredicates[patternIndex];
-      if (predicates.length > 0) {
+      const test = predicates.length === 1 ? predicates[0].test : undefined;
+      if (captureCount === 1 && test) {
+        const accepted = test.name !== captureNames[heapU32[capturesWord]]
+          ? test.absent
+          : test.accepts(readText(
+            heapU32[capturesWord + 1], heapU32[capturesWord + 2], heapU32[capturesWord + 3],
+            heapU32[capturesWord + 4], heapU32[capturesWord + 5],
+          ));
+        heapU32 = C.HEAPU32;
+        if (!accepted) continue;
+      } else if (predicates.length > 0) {
         const accepted = acceptsRangeMatch(
           predicates,
           heapU32,
@@ -1200,7 +1188,7 @@ export class Query {
       const refutedProperties = this.refutedProperties[patternIndex];
       let cWord = capturesWord;
       for (let j = 0; j < captureCount; j++) {
-        result.push({
+        result[count++] = {
           patternIndex,
           name: captureNames[heapU32[cWord]],
           startIndex: heapU32[cWord + 2],
@@ -1208,17 +1196,32 @@ export class Query {
           setProperties,
           assertedProperties,
           refutedProperties,
-        });
+        };
         cWord += 6;
       }
     }
+    result.length = count;
     return result;
+  }
+
+  private run<T>(
+    node: Node, options: QueryOptions, mode: QueryMode,
+    read: (count: number, address: number) => T,
+  ): T {
+    return withQueryCursor(C, this[0], node.tree[0], options.progressCallback ?? null, () => {
+      const [count, address] = this.execute(node, options, mode);
+      try {
+        return read(count, address);
+      } finally {
+        C._free(address);
+      }
+    });
   }
 
   private execute(
     node: Node,
     options: QueryOptions,
-    mode: 'matches' | 'captures' | 'captureRanges' = 'matches',
+    mode: QueryMode,
   ): [number, number] {
     const startPosition = options.startPosition ?? ZERO_POINT;
     const endPosition = options.endPosition ?? ZERO_POINT;
@@ -1318,17 +1321,7 @@ export class Query {
     node: Node,
     options: QueryOptions = {}
   ): QueryCapture[] {
-    return withQueryCursor(C, this[0], node.tree[0], options.progressCallback ?? null,
-      () => this.capturesWithCursor(node, options));
-  }
-
-  private capturesWithCursor(node: Node, options: QueryOptions): QueryCapture[] {
-    const [wordCount, startAddress] = this.execute(node, options, 'captures');
-    try {
-      return this.readCaptures(node, wordCount, startAddress);
-    } finally {
-      C._free(startAddress);
-    }
+    return this.run(node, options, 'captures', (count, address) => this.readCaptures(node, count, address));
   }
 
   private readCaptures(node: Node, wordCount: number, address: number): QueryCapture[] {
@@ -1350,9 +1343,14 @@ export class Query {
         const captureNameId = heap32[word + 2];
         const capturedNode = readNodeFromHeap(heap32, word + 3, tree);
         word += 8;
+        const name = captureNames[captureNameId];
+        const predicates = this.textPredicates[patternIndex];
+        const accepted = !predicates.length || acceptsSingleCapture(predicates, name, capturedNode, readText);
+        if (predicates.length) heap32 = C.HEAP32;
+        if (!accepted) continue;
         result.push({
           patternIndex,
-          name: captureNames[captureNameId],
+          name,
           node: capturedNode,
           setProperties: this.setProperties[patternIndex],
           assertedProperties: this.assertedProperties[patternIndex],

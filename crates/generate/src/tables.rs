@@ -675,6 +675,51 @@ impl ParseState {
 }
 
 impl ParseTable {
+    pub fn large_state_count(&self) -> usize {
+        let threshold = 96.min(self.symbols.len() / 2);
+        self.states
+            .iter()
+            .enumerate()
+            .take_while(|(i, state)| {
+                *i <= 1
+                    || state.terminal_entries.len() + state.nonterminal_entries.len() > threshold
+            })
+            .count()
+    }
+
+    pub fn reorder_states(&mut self, order: &[usize]) {
+        let mut new_ids = vec![0; order.len()];
+        for (id, &old) in order.iter().enumerate() {
+            new_ids[old] = id as u32;
+        }
+        self.states = order
+            .iter()
+            .map(|&old| {
+                let mut state = std::mem::take(&mut self.states[old]);
+                state.update_nonterminal_references(|id, _| new_ids[id as usize]);
+                state
+            })
+            .collect();
+        self.remap_terminal_references(|id| new_ids[id as usize]);
+    }
+
+    // Lexical state merging depends on the original iteration order, so do
+    // this after lexer construction. Keep the first state of each LR core
+    // primary, then cluster its sparse rows for table compression.
+    pub fn group_sparse_states(&mut self) {
+        let dense_count = self.large_state_count();
+        if dense_count == self.states.len() {
+            return;
+        }
+        let mut first = FxHashMap::default();
+        for (i, state) in self.states.iter().enumerate() {
+            first.entry(state.core_id).or_insert(i);
+        }
+        let mut order: Vec<_> = (0..self.states.len()).collect();
+        order[dense_count..].sort_by_key(|&i| first[&self.states[i].core_id]);
+        self.reorder_states(&order);
+    }
+
     pub fn remap_terminal_references(&mut self, mut f: impl FnMut(ParseStateId) -> ParseStateId) {
         self.action_lists
             .remap_scratch

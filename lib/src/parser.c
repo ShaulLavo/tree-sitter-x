@@ -68,6 +68,16 @@ typedef struct {
 
 typedef Array(MissingTokenCandidate) MissingTokenCandidateArray;
 
+// Direct-mapped cache for sparse grammar rows. A hit must match both keys,
+// so collisions only cost a lookup. Large rows already index in constant time.
+typedef struct {
+  TSStateId state;
+  TSSymbol symbol;
+  uint16_t value;
+} CachedAction;
+
+enum { ACTION_CACHE_SIZE = 256 };
+
 struct TSParser {
   Lexer lexer;
   Stack *stack;
@@ -96,6 +106,7 @@ struct TSParser {
   bool canceled_balancing;
   bool has_error;
   bool logging;
+  CachedAction actions[ACTION_CACHE_SIZE];
 };
 
 typedef struct {
@@ -138,6 +149,32 @@ static const char *ts_string_input_read(
 }
 
 // Parser - Private
+
+static inline uint16_t ts_parser__lookup(TSParser *self, TSStateId state, TSSymbol symbol) {
+  const TSLanguage *language = self->language;
+  if (state < language->large_state_count) {
+    return language->parse_table[state * language->symbol_count + symbol];
+  }
+  CachedAction *entry = &self->actions[(state * 31u + symbol) % ACTION_CACHE_SIZE];
+  if (entry->state != state || entry->symbol != symbol) {
+    *entry = (CachedAction) {state, symbol, ts_language_lookup(language, state, symbol)};
+  }
+  return entry->value;
+}
+
+static inline void ts_parser__table_entry(
+  TSParser *self, TSStateId state, TSSymbol symbol, TableEntry *result
+) {
+  if (symbol >= self->language->token_count) {
+    ts_language_table_entry(self->language, state, symbol, result);
+    return;
+  }
+  uint16_t index = ts_parser__lookup(self, state, symbol);
+  const TSParseActionEntry *entry = &self->language->parse_actions[index];
+  result->action_count = entry->entry.count;
+  result->is_reusable = entry->entry.reusable;
+  result->actions = (const TSParseAction *)(entry + 1);
+}
 
 static void ts_parser__log(TSParser *self) {
   if (self->lexer.logger.log) {
@@ -463,12 +500,9 @@ static void ts_parser__external_scanner_deserialize(
   TSParser *self,
   Subtree external_token
 ) {
-  const char *data = NULL;
-  uint32_t length = 0;
-  if (external_token.ptr) {
-    data = ts_external_scanner_state_data(&external_token.ptr->external_scanner_state);
-    length = external_token.ptr->external_scanner_state.length;
-  }
+  ExternalScannerState state = ts_subtree_external_scanner_state(external_token);
+  const char *data = state.data;
+  uint32_t length = state.length;
 
   if (ts_language_is_wasm(self->language)) {
     ts_wasm_store_call_scanner_deserialize(
@@ -783,7 +817,7 @@ static Subtree ts_parser__lex(
     if (found_external_token) {
       MutableSubtree mut_result = ts_subtree_to_mut_unsafe(result);
       ts_external_scanner_state_init(
-        &mut_result.ptr->external_scanner_state,
+        mut_result.ptr,
         self->lexer.debug_buffer,
         external_scanner_state_len
       );
@@ -827,12 +861,14 @@ static void ts_parser__set_cached_token(
 ) {
   TokenCache *cache = &self->token_cache;
   if (token.ptr) ts_subtree_retain(token);
-  if (last_external_token.ptr) ts_subtree_retain(last_external_token);
+  if (cache->last_external_token.ptr != last_external_token.ptr) {
+    if (last_external_token.ptr) ts_subtree_retain(last_external_token);
+    if (cache->last_external_token.ptr) ts_subtree_release(&self->tree_pool, cache->last_external_token);
+    cache->last_external_token = last_external_token;
+  }
   if (cache->token.ptr) ts_subtree_release(&self->tree_pool, cache->token);
-  if (cache->last_external_token.ptr) ts_subtree_release(&self->tree_pool, cache->last_external_token);
   cache->token = token;
   cache->byte_index = byte_index;
-  cache->last_external_token = last_external_token;
 }
 
 static bool ts_parser__has_included_range_difference(
@@ -848,13 +884,66 @@ static bool ts_parser__has_included_range_difference(
   );
 }
 
+// A balanced repetition can begin with a token originally lexed before a
+// reduction. If the new state requires lexing again, compare the resulting
+// token before discarding the whole repetition. Inline leaves have no external
+// scanner payload. Compare padding, lookahead and flags as well as the symbol.
+static bool ts_parser__same_inline_leaf(Subtree tree, Subtree token) {
+  if (!token.data.is_inline || !token.data.size_bytes) return false;
+  while (ts_subtree_child_count(tree)) tree = ts_subtree_children(tree)[0];
+  if (!tree.data.is_inline) return false;
+  tree.data.parse_state = token.data.parse_state;
+  return !memcmp(&tree.data, &token.data, sizeof(tree.data));
+}
+
+// Matching the first token says nothing about error recovery later in the
+// repetition, whose outcome depends on the context it ran in. Descend to the
+// largest repetition with the same first token and no errors or fragile edges.
+static Subtree ts_parser__clean_repetition(TSParser *self, Subtree tree) {
+  while (ts_subtree_repeat_depth(tree)) {
+    if (!ts_subtree_error_cost(tree) && !ts_subtree_is_fragile(tree)) return tree;
+    reusable_node_descend(&self->reusable_node);
+    tree = reusable_node_tree(&self->reusable_node);
+  }
+  return NULL_SUBTREE;
+}
+
+static void ts_parser__defer_reuse(
+  TSParser *self, StackVersion version, TSStateId *state, Subtree tree,
+  const TableEntry *entry, Subtree *recheck
+) {
+  if (ts_subtree_repeat_depth(tree) && entry->action_count && !ts_subtree_extra(tree)) {
+    *recheck = ts_parser__clean_repetition(self, tree);
+    if (recheck->ptr) return;
+  }
+  // A fresh parse lexes an extra before reducing a reused node preceding
+  // it. Inside a non-terminal extra a later breakdown cannot reach it.
+  if (ts_subtree_extra(tree)) {
+    ts_parser__breakdown_top_of_stack(self, version);
+    *state = ts_stack_state(self->stack, version);
+  }
+  reusable_node_advance_past_leaf(&self->reusable_node);
+}
+
+static bool ts_parser__confirm_reuse(TSParser *self, Subtree tree, Subtree *token) {
+  if (!ts_parser__same_inline_leaf(tree, *token)) {
+    reusable_node_advance_past_leaf(&self->reusable_node);
+    return false;
+  }
+  // The replaced token is inline and has no reference to release.
+  ts_subtree_retain(tree);
+  *token = tree;
+  return true;
+}
+
 static Subtree ts_parser__reuse_node(
   TSParser *self,
   StackVersion version,
   TSStateId *state,
   uint32_t position,
   Subtree last_external_token,
-  TableEntry *table_entry
+  TableEntry *table_entry,
+  Subtree *recheck
 ) {
   Subtree result;
   while ((result = reusable_node_tree(&self->reusable_node)).ptr) {
@@ -936,14 +1025,7 @@ static Subtree ts_parser__reuse_node(
         TREE_NAME(result),
         SYM_NAME(leaf_symbol)
       );
-      if (ts_subtree_extra(result)) {
-        // A fresh parse lexes this extra before reducing a reused node before it, and lexing it in
-        // this later state can give a different token. Inside a non-terminal extra, a breakdown
-        // couldn't reach that node either. So break it down now.
-        ts_parser__breakdown_top_of_stack(self, version);
-        *state = ts_stack_state(self->stack, version);
-      }
-      reusable_node_advance_past_leaf(&self->reusable_node);
+      ts_parser__defer_reuse(self, version, state, result, table_entry, recheck);
       break;
     }
 
@@ -1142,7 +1224,9 @@ static StackVersion ts_parser__reduce(
     }
 
     TSStateId state = ts_stack_state(self->stack, slice_version);
-    TSStateId next_state = ts_language_next_state(self->language, state, symbol);
+    TSStateId next_state = symbol >= self->language->token_count && symbol < self->language->symbol_count
+      ? ts_parser__lookup(self, state, symbol)
+      : ts_language_next_state(self->language, state, symbol);
     // The reduction that ends a non-terminal extra returns to the state before it, and is made
     // from a state with no lexer, as the states at the end of a non-terminal extra are.
     if (
@@ -1211,7 +1295,7 @@ static void ts_parser__accept(
         root = ts_subtree_from_mut(ts_subtree_new_node_at(
           ts_subtree_symbol(tree),
           &trees,
-          tree.ptr->production_id,
+          ts_subtree_production_id(tree),
           self->language,
           &included,
           length_zero()
@@ -1774,6 +1858,7 @@ static void ts_parser__handle_error(
 }
 
 static bool ts_parser__check_progress(TSParser *self, Subtree *lookahead, const uint32_t *position, uint32_t operations) {
+  if (!self->parse_options.progress_callback) return true;
   self->operation_count += operations;
   if (self->operation_count >= OP_COUNT_PER_PARSER_CALLBACK_CHECK) {
     self->operation_count = 0;
@@ -1784,7 +1869,7 @@ static bool ts_parser__check_progress(TSParser *self, Subtree *lookahead, const 
   }
   if (
     self->operation_count == 0 &&
-    (self->parse_options.progress_callback && self->parse_options.progress_callback(&self->parse_state))
+    self->parse_options.progress_callback(&self->parse_state)
   ) {
     if (lookahead && lookahead->ptr) {
       ts_subtree_release(&self->tree_pool, *lookahead);
@@ -1804,13 +1889,14 @@ static bool ts_parser__advance(
   Subtree last_external_token = ts_stack_last_external_token(self->stack, version);
 
   bool did_reuse = true;
+  Subtree recheck = NULL_SUBTREE;
   Subtree lookahead = NULL_SUBTREE;
   TableEntry table_entry = {.action_count = 0};
 
   // If possible, reuse a node from the previous syntax tree.
-  if (allow_node_reuse) {
+  if (allow_node_reuse && self->old_tree.ptr) {
     lookahead = ts_parser__reuse_node(
-      self, version, &state, position, last_external_token, &table_entry
+      self, version, &state, position, last_external_token, &table_entry, &recheck
     );
   }
 
@@ -1833,7 +1919,7 @@ static bool ts_parser__advance(
 
       if (lookahead.ptr) {
         ts_parser__set_cached_token(self, position, last_external_token, lookahead);
-        ts_language_table_entry(self->language, state, ts_subtree_symbol(lookahead), &table_entry);
+        ts_parser__table_entry(self, state, ts_subtree_symbol(lookahead), &table_entry);
       }
 
       // When parsing a non-terminal extra, a null lookahead indicates the
@@ -1842,6 +1928,11 @@ static bool ts_parser__advance(
       else {
         ts_language_table_entry(self->language, state, ts_builtin_sym_end, &table_entry);
       }
+    }
+
+    if (recheck.ptr) {
+      did_reuse = ts_parser__confirm_reuse(self, recheck, &lookahead);
+      recheck = NULL_SUBTREE;
     }
 
     // If a progress callback was provided, then check every
@@ -1934,8 +2025,8 @@ static bool ts_parser__advance(
       if (!lookahead.ptr) {
         needs_lex = true;
       } else {
-        ts_language_table_entry(
-          self->language,
+        ts_parser__table_entry(
+          self,
           state,
           ts_subtree_leaf_symbol(lookahead),
           &table_entry
@@ -2021,6 +2112,37 @@ static bool ts_parser__advance(
     ts_stack_pause(self->stack, version, lookahead);
     return true;
   }
+}
+
+// When only one stack version is active, keep parsing it until there is
+// another version to compare, a range boundary, a pause or a completed tree.
+static bool ts_parser__run_version(
+  TSParser *self, StackVersion version, uint32_t version_count,
+  uint32_t *position, uint32_t *last_position
+) {
+  bool single = version_count == 1;
+  while (ts_stack_is_active(self->stack, version)) {
+    LOG(
+      "process version:%u, version_count:%u, state:%d, row:%u, col:%u",
+      version, ts_stack_version_count(self->stack), ts_stack_state(self->stack, version),
+      ts_stack_position(self->stack, version).extent.row,
+      ts_stack_position(self->stack, version).extent.column
+    );
+    uint32_t before = version ? ts_stack_position(self->stack, version).bytes : 0;
+    if (!ts_parser__advance(self, version, single)) return false;
+    LOG_STACK();
+    *position = ts_stack_position(self->stack, version).bytes;
+    // Later versions stop when they catch the first. A zero-width shift
+    // at that position still needs its reductions before condensing.
+    if (*position < *last_position) continue;
+    if (*position == *last_position && (!version || *position <= before)) continue;
+    *last_position = *position;
+    if (!single || self->finished_tree.ptr || ts_stack_version_count(self->stack) != 1) break;
+    if (self->included_range_difference_index < self->included_range_differences.size) break;
+    // Keep the post-error progress accounting performed by version_status.
+    ts_stack_node_count_since_error(self->stack, version);
+  }
+  return true;
 }
 
 static uint32_t ts_parser__condense_stack(TSParser *self) {
@@ -2297,6 +2419,7 @@ bool ts_parser_set_language(TSParser *self, const TSLanguage *language) {
     }
   }
 
+  if (language) memset(self->actions, 0xff, sizeof(self->actions));
   self->language = ts_language_copy(language);
   return true;
 }
@@ -2433,43 +2556,11 @@ TSTree *ts_parser_parse(
       version < version_count;
       version++
     ) {
-      bool allow_node_reuse = version_count == 1;
-      while (ts_stack_is_active(self->stack, version)) {
-        LOG(
-          "process version:%u, version_count:%u, state:%d, row:%u, col:%u",
-          version,
-          ts_stack_version_count(self->stack),
-          ts_stack_state(self->stack, version),
-          ts_stack_position(self->stack, version).extent.row,
-          ts_stack_position(self->stack, version).extent.column
-        );
-
-        uint32_t position_before_advance = ts_stack_position(self->stack, version).bytes;
-        if (!ts_parser__advance(self, version, allow_node_reuse)) {
-          if (self->has_scanner_error) goto exit;
-          return NULL;
-        }
-
-        LOG_STACK();
-
-        // Stop processing this version once it's past `last_position`, the furthest position any
-        // version has reached, or, for versions after the first, once this advance moved it to
-        // `last_position`. Shifting a zero-width token there doesn't move it, so it keeps going to
-        // the next token, as the first version does. Otherwise the stack could be condensed first,
-        // and the nodes this version then reduces on that token wouldn't be marked fragile.
-        position = ts_stack_position(self->stack, version).bytes;
-        if (
-          position > last_position ||
-          (version > 0 && position == last_position && position > position_before_advance)
-        ) {
-          last_position = position;
-          break;
-        }
-      }
+      if (ts_parser__run_version(self, version, version_count, &position, &last_position)) continue;
+      if (self->has_scanner_error) goto exit;
+      return NULL;
     }
 
-    // After advancing each version of the stack, re-sort the versions by their cost,
-    // removing any versions that are no longer worth pursuing.
     uint32_t min_error_cost = ts_parser__condense_stack(self);
 
     // If there's already a finished parse tree that's better than any in-progress version,

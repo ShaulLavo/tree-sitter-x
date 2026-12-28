@@ -18,21 +18,9 @@ extern "C" {
 #define TS_TREE_STATE_NONE UINT16_MAX
 #define NULL_SUBTREE ((Subtree) {.ptr = NULL})
 
-// The serialized state of an external scanner.
-//
-// Every time an external token subtree is created after a call to an
-// external scanner, the scanner's `serialize` function is called to
-// retrieve a serialized copy of its state. The bytes are then copied
-// onto the subtree itself so that the scanner's state can later be
-// restored using its `deserialize` function.
-//
-// Small byte arrays are stored inline, and long ones are allocated
-// separately on the heap.
+// A borrowed view of an external token's serialized scanner state.
 typedef struct {
-  union {
-    char *long_data;
-    char short_data[24];
-  };
+  const char *data;
   uint32_t length;
 } ExternalScannerState;
 
@@ -129,6 +117,14 @@ typedef struct {
   bool is_missing : 1;
   bool is_keyword : 1;
 
+  // Only internal nodes have a production. Only external leaves own scanner
+  // bytes. Sharing the padding after the flags keeps heap data in nine
+  // subtree slots on both 32-bit and 64-bit targets.
+  union {
+    uint16_t production_id;
+    uint16_t scanner_state_length;
+  };
+
   union {
     // Non-terminal subtrees (`child_count > 0`)
     struct {
@@ -137,7 +133,6 @@ typedef struct {
       uint32_t visible_descendant_count;
       int32_t dynamic_precedence;
       uint32_t repeat_depth;
-      uint16_t production_id;
       struct {
         TSSymbol symbol;
         TSStateId parse_state;
@@ -145,7 +140,8 @@ typedef struct {
     };
 
     // External terminal subtrees (`child_count == 0 && has_external_tokens`)
-    ExternalScannerState external_scanner_state;
+    char short_scanner_state[24];
+    char *long_scanner_state;
 
     // Error terminal subtrees (`child_count == 0 && symbol == ts_builtin_sym_error`)
     int32_t lookahead_char;
@@ -184,10 +180,8 @@ typedef struct {
   bool excludes_text;
 } IncludedText;
 
-void ts_external_scanner_state_init(ExternalScannerState *self, const char *data, uint32_t length);
-const char *ts_external_scanner_state_data(const ExternalScannerState *self);
-bool ts_external_scanner_state_eq(const ExternalScannerState *self, const char *buffer, uint32_t length);
-void ts_external_scanner_state_delete(ExternalScannerState *self);
+void ts_external_scanner_state_init(SubtreeHeapData *leaf, const char *data, uint32_t length);
+bool ts_external_scanner_state_eq(ExternalScannerState state, const char *buffer, uint32_t length);
 
 void ts_subtree_array_copy(SubtreeArray self, SubtreeArray *dest);
 void ts_subtree_array_clear(SubtreePool *pool, SubtreeArray *self);
@@ -262,7 +256,7 @@ Subtree ts_subtree_edit(Subtree self, const TSInputEdit *edit, SubtreePool *pool
 char *ts_subtree_string(Subtree self, TSSymbol alias_symbol, bool alias_is_named, const TSLanguage *language, bool include_all);
 void ts_subtree_print_dot_graph(Subtree self, const TSLanguage *language, FILE *f);
 Subtree ts_subtree_last_external_token(Subtree tree);
-const ExternalScannerState *ts_subtree_external_scanner_state(Subtree self);
+ExternalScannerState ts_subtree_external_scanner_state(Subtree self);
 bool ts_subtree_external_scanner_state_eq(Subtree self, Subtree other);
 
 // Converts a document position to a position in the included text, with all excluded text
@@ -373,7 +367,8 @@ static inline uint32_t ts_subtree_child_count(Subtree self) {
 }
 
 static inline uint32_t ts_subtree_repeat_depth(Subtree self) {
-  return self.data.is_inline ? 0 : self.ptr->repeat_depth;
+  // On external leaves the same storage holds the scanner state.
+  return ts_subtree_child_count(self) ? self.ptr->repeat_depth : 0;
 }
 
 static inline uint32_t ts_subtree_is_repetition(Subtree self) {
