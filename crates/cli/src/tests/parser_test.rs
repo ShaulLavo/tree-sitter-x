@@ -1,20 +1,16 @@
 use std::{
+    mem::transmute_copy,
     ops::ControlFlow,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
-    thread,
-    time::{self, Duration},
+    slice,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread, time,
 };
 
 use tree_sitter::{
     Decode, IncludedRangesError, InputEdit, LogType, ParseOptions, ParseState, Parser, Point,
-    Range, Tree,
+    Range, Tree, ffi,
 };
-use tree_sitter_generate::{
-    ExtractTokensError, GenerateError, PrepareGrammarError, load_grammar_file,
-};
+use tree_sitter_generate::{ExtractTokensError, GenerateError, PrepareGrammarError};
 
 use super::helpers::{
     allocations,
@@ -24,11 +20,7 @@ use super::helpers::{
 use crate::{
     fuzz::edits::Edit,
     parse::perform_edit,
-    tests::{
-        generate_parser,
-        helpers::fixtures::{fixtures_dir, get_test_fixture_language},
-        invert_edit,
-    },
+    tests::{generate_parser, helpers::fixtures::get_test_fixture_language, invert_edit},
 };
 
 #[test]
@@ -2031,6 +2023,99 @@ fn test_parsing_error_in_invalid_included_ranges() {
 }
 
 #[test]
+fn test_parsing_with_aliased_included_ranges() {
+    let language = get_language("javascript");
+    let source = "/*0*/a;/*1*/b;/*2*/c;/*3*/d;";
+    let make_range = |start: usize, end: usize| Range {
+        start_byte: start,
+        end_byte: end,
+        start_point: Point::new(0, start),
+        end_point: Point::new(0, end),
+    };
+    let all_ranges = [
+        make_range(5, 7),
+        make_range(12, 14),
+        make_range(19, 21),
+        make_range(26, 28),
+    ];
+    let raw_ranges: Vec<ffi::TSRange> = all_ranges.iter().copied().map(Into::into).collect();
+
+    unsafe {
+        let parser = ffi::ts_parser_new();
+        // `Language` is `#[repr(transparent)]` over `*const ffi::TSLanguage`.
+        let raw_language: *const ffi::TSLanguage = transmute_copy(&language);
+        assert!(ffi::ts_parser_set_language(parser, raw_language));
+        assert!(ffi::ts_parser_set_included_ranges(
+            parser,
+            raw_ranges.as_ptr(),
+            raw_ranges.len() as u32,
+        ));
+
+        let check_ranges_and_parse = |expected: &[Range]| {
+            let mut count = 0;
+            let ptr = ffi::ts_parser_included_ranges(parser, &raw mut count);
+            let actual: Vec<Range> = slice::from_raw_parts(ptr, count as usize)
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect();
+            assert_eq!(actual, expected);
+
+            let tree = ffi::ts_parser_parse_string(
+                parser,
+                std::ptr::null(),
+                source.as_ptr().cast(),
+                source.len() as u32,
+            );
+            assert!(!tree.is_null());
+            let root = ffi::ts_tree_root_node(tree);
+            assert_eq!(ffi::ts_node_named_child_count(root), expected.len() as u32);
+            for (i, range) in expected.iter().enumerate() {
+                let child = ffi::ts_node_named_child(root, i as u32);
+                assert_eq!(ffi::ts_node_start_byte(child) as usize, range.start_byte);
+                assert_eq!(ffi::ts_node_end_byte(child) as usize, range.end_byte);
+                assert_eq!(
+                    Point::from(ffi::ts_node_start_point(child)),
+                    range.start_point
+                );
+            }
+            ffi::ts_tree_delete(tree);
+        };
+
+        // Exact self-alias (`ranges == self->included_ranges`, same count).
+        let mut count = 0;
+        let ranges = ffi::ts_parser_included_ranges(parser, &raw mut count);
+        assert!(ffi::ts_parser_set_included_ranges(parser, ranges, count));
+        check_ranges_and_parse(&all_ranges);
+
+        // Shifted shrinking subslice (`ranges + 1`, drops the first range).
+        let ranges = ffi::ts_parser_included_ranges(parser, &raw mut count);
+        assert!(ffi::ts_parser_set_included_ranges(
+            parser,
+            ranges.add(1),
+            count - 1,
+        ));
+        check_ranges_and_parse(&all_ranges[1..]);
+
+        // Prefix shrinking subslice (`ranges`, drops the last range).
+        let ranges = ffi::ts_parser_included_ranges(parser, &raw mut count);
+        assert!(ffi::ts_parser_set_included_ranges(
+            parser,
+            ranges,
+            count - 1,
+        ));
+        check_ranges_and_parse(&all_ranges[1..3]);
+
+        // Single-element shifted subslice (`ranges + 1`, count 1).
+        let ranges = ffi::ts_parser_included_ranges(parser, &raw mut count);
+        assert!(ffi::ts_parser_set_included_ranges(parser, ranges.add(1), 1));
+        check_ranges_and_parse(&all_ranges[2..3]);
+
+        ffi::ts_parser_delete(parser);
+    }
+}
+
+#[test]
 fn test_parsing_utf16_code_with_errors_at_the_end_of_an_included_range() {
     let source_code = "<script>a.</script>";
     let utf16_source_code = source_code
@@ -2915,7 +3000,7 @@ fn test_grammars_that_should_not_compile() {
         }
         "#,
     ) {
-        Err(GenerateError::Prepare(error)) => assert_eq!(
+        Err(GenerateError::Prepare { error, .. }) => assert_eq!(
             error,
             PrepareGrammarError::ExtractTokens(ExtractTokensError::EmptyString(
                 "source_file".into()
@@ -3144,46 +3229,15 @@ fn test_error_recovery_with_tokens_that_match_the_empty_string() {
 }
 
 #[test]
-fn test_grammar_that_should_hang_and_not_segfault() {
-    fn hang_test() {
-        let test_grammar_dir = fixtures_dir()
-            .join("test_grammars")
-            .join("get_col_should_hang_not_crash");
+fn test_parsing_get_column_past_eof() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("get_col_past_eof"))
+        .unwrap();
 
-        let grammar_json = load_grammar_file(&test_grammar_dir.join("grammar.js"), None)
-            .expect("Failed to load grammar file");
-
-        let (parser_name, parser_code) =
-            generate_parser(grammar_json.as_str()).expect("Failed to generate parser");
-
-        let language =
-            get_test_language(&parser_name, &parser_code, Some(test_grammar_dir.as_path()));
-
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language)
-            .expect("Failed to set parser language");
-
-        let code_that_should_hang = "\nHello";
-
-        parser
-            .parse(code_that_should_hang, None)
-            .expect("Parse operation completed unexpectedly");
-    }
-
-    let timeout = Duration::from_millis(500);
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || tx.send(std::panic::catch_unwind(hang_test)));
-
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(())) => panic!("The test completed rather than hanging"),
-        Ok(Err(panic_info)) => panic!("The test panicked unexpectedly: {panic_info:?}"),
-        Err(mpsc::RecvTimeoutError::Timeout) => {} // Expected
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            panic!("The test thread disconnected unexpectedly")
-        }
-    }
+    // The scanner calls `advance` and `get_column` well past EOF without checking `eof`.
+    // Verify it finishes cleanly without reading out of bounds.
+    parser.parse("\nHello", None).unwrap();
 }
 
 #[test]

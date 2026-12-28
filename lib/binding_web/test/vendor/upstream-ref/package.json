@@ -2,7 +2,7 @@
   "name": "web-tree-sitter-upstream",
   "version": "0.28.0",
   "private": true,
-  "description": "Vendored upstream tree-sitter/tree-sitter web-tree-sitter build (Emscripten) at commit cf7dc73453f27ddff708429e1a39a7788124b040, used as the version-matched reference for differential.test.ts. Rebuild with script/build-upstream-ref.sh when re-syncing.",
+  "description": "Vendored upstream tree-sitter/tree-sitter web-tree-sitter build (Emscripten) at commit e0754b4c2bd27b1d1dd81d004e73f82743426a47, used as the version-matched reference for differential.test.ts. Rebuild with script/build-upstream-ref.sh when re-syncing.",
   "type": "module",
   "types": "./web-tree-sitter.d.ts",
   "exports": {

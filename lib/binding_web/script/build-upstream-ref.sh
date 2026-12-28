@@ -17,7 +17,7 @@
 #   lib/binding_web/script/build-upstream-ref.sh [<commit-ish>]
 set -euo pipefail
 
-UPSTREAM_REF="${1:-cf7dc73453f27ddff708429e1a39a7788124b040}"
+UPSTREAM_REF="${1:-e0754b4c2bd27b1d1dd81d004e73f82743426a47}"
 UPSTREAM_URL="https://github.com/tree-sitter/tree-sitter.git"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # lib/binding_web
