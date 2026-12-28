@@ -64,6 +64,14 @@ function assertScalars(module: Awaited<ReturnType<typeof createModule>>, address
   expect(module.getValue(address, 'i64')).toBe(-4294967297);
 }
 
+// Compile once before either heap mode installs spies on WebAssembly.Memory.
+let memoryFixture: Uint8Array;
+let heapDataFixture: Uint8Array;
+beforeAll(() => {
+  memoryFixture = buildFixture('memory', true);
+  heapDataFixture = buildFixture('heap-data');
+}, 60_000);
+
 const conversionDescriptor = Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype, 'toResizableBuffer');
 const modes = typeof WebAssembly.Memory.prototype.toResizableBuffer === 'function'
   ? ['resizable', 'fixed'] : ['fixed'];
@@ -79,7 +87,7 @@ describe.each(modes)('%s heap', (mode) => {
   });
 
   it('refreshes before constructors grow memory and call JS', async () => {
-    const { module, memory } = await runtime({ wasmBinary: buildFixture('memory', true) });
+    const { module, memory } = await runtime({ wasmBinary: memoryFixture });
     const initializedLength = Reflect.get(module, '_initialized_length') as () => number;
     expect(initializedLength()).toBe(0);
     const bytes = module.HEAPU8;
@@ -151,7 +159,7 @@ describe.each(modes)('%s heap', (mode) => {
   it('links side-module data after its allocation grows memory', async () => {
     const { module } = await runtime();
     const initial = module.HEAPU8.byteLength;
-    const side = await module.loadWebAssemblyModule(buildFixture('heap-data'), { loadAsync: true });
+    const side = await module.loadWebAssemblyModule(heapDataFixture, { loadAsync: true });
     const address = side.data_address;
     expect(module.HEAPU8.byteLength).toBeGreaterThan(initial);
     expect(module.HEAPU8[address()]).toBe(0);
