@@ -456,8 +456,8 @@ fn test_captures_on_repeated_branch_that_starts_with_repeated_predicate() {
     );
 }
 
-/// A group without node patterns leaves a state only one way to go on. If there were two, the
-/// number of states would double with each group.
+/// When a state can go on past a group in two ways, it must not become two states that go on
+/// from the same step. Otherwise, the number of states would double with each group.
 #[test]
 fn test_many_repeated_predicates_do_not_add_states() {
     run_with_hang_limit(
@@ -474,9 +474,23 @@ fn test_many_repeated_predicates_do_not_add_states() {
                 "[(X* X+) X?]*",
             ];
             let groups_with_node = ["[(true) X*]", "(X* (true)?)+"];
+            // Each of these leaves another state behind at the group, so the number of states
+            // grows faster, as it does for `(_)?`. If it doubled, it would be over the limit.
+            let groups_that_loop = [
+                "[(X*)*]",
+                "[X+ (X* X*)+]*",
+                "[(X* X*)+ X]*",
+                "[[X+]* [X+ X+]]",
+                "[(X* (true)?)+ (string)]*",
+                "[((X*)+ (true)?)+ (string)]*",
+            ];
 
             for group in groups.iter().chain(&groups_with_node) {
                 let row = [*group; 25].join(" ");
+                assert_few_states(&format!("(document (null) @z {row} (number) @n)"));
+            }
+            for group in groups_that_loop {
+                let row = [group; 10].join(" ");
                 assert_few_states(&format!("(document (null) @z {row} (number) @n)"));
             }
             for group in groups {
@@ -492,7 +506,7 @@ fn test_many_repeated_predicates_do_not_add_states() {
 }
 
 /// Each state in progress needs a list for its captures, so a limit on the number of lists
-/// also limits the number of states. The patterns here need less than half of this limit.
+/// also limits the number of states.
 fn assert_few_states(pattern: &str) {
     const MAX_STATES: u32 = 1024;
     let source = "null 1";

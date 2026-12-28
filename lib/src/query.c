@@ -31,6 +31,7 @@
 #define MAX_STATE_PREDECESSOR_COUNT 256
 #define MAX_ANALYSIS_STATE_DEPTH 8
 #define MAX_ANALYSIS_ITERATION_COUNT 256
+#define MAX_UNCHECKED_SPLIT_COUNT 8
 
 /*
  * Stream - A sequence of unicode characters derived from a UTF8 string.
@@ -180,6 +181,12 @@ typedef struct {
 } StepOffset;
 
 typedef Array(uint32_t) StepIndexArray;
+
+typedef struct {
+  uint16_t step_index;
+  bool seeking_immediate_match;
+  bool skipped_quantifier;
+} SplitStep;
 
 /*
  * QueryState - The state of an in-progress match of a particular pattern
@@ -384,6 +391,8 @@ struct TSQueryCursor {
   TSTreeCursor cursor;
   QueryStateList states;
   QueryStateList finished_states;
+  // The steps where copies of the state that is being split already start.
+  Array(SplitStep) split_steps;
   // Tracks how much of finished_states is in heap order. Elements at indices
   // < this value satisfy the min-heap property; elements >= this value are
   // newly pushed and need to be sifted into place. Only used by `next_capture`.
@@ -3174,41 +3183,6 @@ static void ts_query__finish_repetitions(TSQuery *self, uint32_t start, uint32_t
   array_delete(&start_steps);
 }
 
-// If a state at this step can only go on to one later step, without matching a node, then
-// return that step. Otherwise, return the step itself.
-static uint32_t ts_query__only_next_step(const TSQuery *self, uint32_t step_index) {
-  const QueryStep *step = array_get(&self->steps, step_index);
-  if (step->is_dead_end && step->alternative_index != NONE) return step->alternative_index;
-  if (step->is_pass_through && step->alternative_index == step_index + 1) return step_index + 1;
-  return step_index;
-}
-
-static bool ts_query__only_lead_to_same_step(const TSQuery *self, uint32_t left, uint32_t right) {
-  while (left != right) {
-    uint32_t *earlier = left < right ? &left : &right;
-    uint32_t next_index = ts_query__only_next_step(self, *earlier);
-    if (next_index <= *earlier) return false;
-    *earlier = next_index;
-  }
-  return true;
-}
-
-// The query cursor splits a state at a pass-through step. If both ways lead to the same step
-// without matching a node, as in `[((#set! a b))+ ((#set! a b))+]`, then the number of states
-// doubles with each such group. Leave only one way there. The two ways go through later
-// steps, so handle those first.
-//
-// A repetition's copy of a pass-through step has no alternative, and the cursor uses it to
-// match a node, so leave it as it is.
-static void ts_query__join_empty_branches(TSQuery *self) {
-  for (uint32_t i = self->steps.size; i-- > 0;) {
-    QueryStep *step = array_get(&self->steps, i);
-    if (!step->is_pass_through || step->alternative_index == NONE) continue;
-    if (!ts_query__only_lead_to_same_step(self, i + 1, step->alternative_index)) continue;
-    step->alternative_index = i + 1;
-  }
-}
-
 // Read one S-expression pattern from the stream, and incorporate it into
 // the query's internal state machine representation. For nested patterns,
 // this function calls itself recursively.
@@ -3952,7 +3926,6 @@ TSQuery *ts_query_new(
     return NULL;
   }
 
-  ts_query__join_empty_branches(self);
   ts_query__build_symbol_pattern_map(self);
 
   #ifdef DEBUG_DUMP_STEPS
@@ -4193,6 +4166,7 @@ TSQueryCursor *ts_query_cursor_new(void) {
     .halted = false,
     .states = array_new(),
     .finished_states = array_new(),
+    .split_steps = array_new(),
     .capture_list_pool = capture_list_pool_new(),
     .included_range = {
       .start_point = {0, 0},
@@ -4217,6 +4191,7 @@ TSQueryCursor *ts_query_cursor_new(void) {
 void ts_query_cursor_delete(TSQueryCursor *self) {
   array_delete(&self->states);
   array_delete(&self->finished_states);
+  array_delete(&self->split_steps);
   ts_tree_cursor_delete(&self->cursor);
   capture_list_pool_delete(&self->capture_list_pool);
   ts_free(self);
@@ -4786,6 +4761,32 @@ static QueryState *ts_query_cursor__copy_state(
   array_insert(&self->states, state_index + 1, copy);
   *state_ref = array_get(&self->states, state_index);
   return array_get(&self->states, state_index + 1);
+}
+
+// When a state splits without matching a node, all of its copies have the same captures. If
+// two copies start at the same step, then they lead to the same matches, so only the first is
+// needed. Otherwise, the number of copies could double with each group that matches nothing.
+// A copy that must match the next node does not replace one that can also match a later node.
+//
+// Drop a new copy if an earlier one makes it redundant, and otherwise remember it. Most states
+// split into few copies, so this is only used once there are more than
+// `MAX_UNCHECKED_SPLIT_COUNT`. The other redundant copies are dropped after the split.
+static TS_COLD bool ts_query_cursor__drop_redundant_copy(TSQueryCursor *self, QueryState *copy) {
+  for (uint32_t i = 0; i < self->split_steps.size; i++) {
+    const SplitStep *entry = array_get(&self->split_steps, i);
+    if (entry->step_index != copy->step_index) continue;
+    if (entry->skipped_quantifier != copy->skipped_quantifier) continue;
+    if (entry->seeking_immediate_match && !copy->seeking_immediate_match) continue;
+    capture_list_pool_release(&self->capture_list_pool, copy->capture_list_id);
+    array_erase(&self->states, (uint32_t)(copy - self->states.contents));
+    return true;
+  }
+  array_push(&self->split_steps, ((SplitStep) {
+    .step_index = copy->step_index,
+    .seeking_immediate_match = copy->seeking_immediate_match,
+    .skipped_quantifier = copy->skipped_quantifier,
+  }));
+  return false;
 }
 
 static inline bool ts_query_cursor__should_descend(
@@ -5483,6 +5484,7 @@ static inline bool ts_query_cursor__advance(
           // to pursue both alternatives. The alternative step itself may have an alternative,
           // so this is an interactive process.
           uint32_t end_index = j + 1;
+          array_clear(&self->split_steps);
           for (uint32_t k = j; k < end_index; k++) {
             QueryState *child_state = array_get(&self->states, k);
             QueryStep *child_step = array_get(&self->query->steps, child_state->step_index);
@@ -5502,8 +5504,6 @@ static inline bool ts_query_cursor__advance(
               if (child_step->is_pass_through) {
                 child_state->step_index++;
                 k--;
-                // If both ways are the same, then there is nothing to split.
-                if (child_step->alternative_index == child_state->step_index) continue;
               }
 
               // A `?`/`*` zero-skip past a step that carries a trailing last-child
@@ -5560,6 +5560,14 @@ static inline bool ts_query_cursor__advance(
                   // Otherwise the skipped step carried a leading *between* anchor
                   // (`A . Q* ...`): with zero `Q` that adjacency vanishes, while the skip
                   // target's own anchor, if any, still applies (`A . Q* . B` stays adjacent).
+                }
+
+                if (
+                  TS_UNLIKELY(end_index - j > MAX_UNCHECKED_SPLIT_COUNT) &&
+                  ts_query_cursor__drop_redundant_copy(self, copy)
+                ) {
+                  end_index--;
+                  copy_count--;
                 }
               }
             }
