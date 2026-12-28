@@ -2,10 +2,12 @@ use std::{
     cmp,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
+    hash::{Hash, Hasher},
     mem::swap,
 };
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use hashbrown::{HashTable, hash_table};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -18,7 +20,7 @@ use super::{
     rules::{Alias, AliasMap, Symbol, SymbolType, SymbolView, TokenSet},
     strpool::{StrId, StrPool},
     tables::{
-        AdvanceAction, FieldLocation, GotoAction, LexState, LexTable, ParseAction, ParseTable,
+        AdvanceAction, FieldLocation, LexState, LexTable, ParseAction, ParseStateId, ParseTable,
     },
 };
 use crate::tables::{ActionListId, ActionListPool};
@@ -1375,10 +1377,7 @@ impl Generator {
                     self,
                     "[{}] = STATE({}),",
                     self.symbol_ids[symbol],
-                    match action {
-                        GotoAction::Goto(state) => *state as usize,
-                        GotoAction::ShiftExtra => i,
-                    }
+                    action.target_state(i as ParseStateId)
                 );
             }
 
@@ -1400,7 +1399,140 @@ impl Generator {
         add_line!(self, "}};");
         add_line!(self, "");
 
-        self.add_small_parse_table(&mut parse_table_entries, &mut next_parse_action_list_index);
+        let states = &self.parse_table.states;
+        let small_states = &states[self.large_state_count..];
+        if !small_states.is_empty() {
+            add_line!(self, "static const uint16_t ts_small_parse_table[] = {{");
+            indent!(self);
+
+            let mut next_table_index = 0;
+            let mut small_state_indices = Vec::with_capacity(small_states.len());
+            // States with identical terminal entries (interned symbol lists + canonicalized
+            // action lists) and resolved non-terminal gotos emit identical small-table rows,
+            // even when their lex modes or reserved words differ.
+            let mut seen_small_states =
+                HashTable::<ParseStateId>::with_capacity(small_states.len());
+            let hash_small_state = |state_id: ParseStateId| {
+                let state = &states[state_id as usize];
+                let mut hasher = FxHasher::default();
+                state.terminal_entries.hash(&mut hasher);
+                state.nonterminal_entries.len().hash(&mut hasher);
+                for &(symbol, action) in state.nonterminal_entries.as_slice() {
+                    symbol.hash(&mut hasher);
+                    action.target_state(state_id).hash(&mut hasher);
+                }
+                hasher.finish()
+            };
+            let small_states_equal = |a_id: ParseStateId, b_id: ParseStateId| {
+                let a = &states[a_id as usize];
+                let b = &states[b_id as usize];
+                a.terminal_entries == b.terminal_entries
+                    && a.nonterminal_entries.len() == b.nonterminal_entries.len()
+                    && a.nonterminal_entries
+                        .as_slice()
+                        .iter()
+                        .zip(b.nonterminal_entries.as_slice())
+                        .all(|(&(sa, aa), &(sb, ab))| {
+                            (sa, aa.target_state(a_id)) == (sb, ab.target_state(b_id))
+                        })
+            };
+            let mut symbols_by_value = FxHashMap::<(u32, SymbolType), Vec<Symbol>>::default();
+            for (offset, state) in small_states.iter().enumerate() {
+                let state_id = (self.large_state_count + offset) as ParseStateId;
+                match seen_small_states.entry(
+                    hash_small_state(state_id),
+                    |&other_id| small_states_equal(other_id, state_id),
+                    |&other_id| hash_small_state(other_id),
+                ) {
+                    hash_table::Entry::Occupied(entry) => {
+                        let existing_small_idx = *entry.get() as usize - self.large_state_count;
+                        small_state_indices.push(small_state_indices[existing_small_idx]);
+                        continue;
+                    }
+                    hash_table::Entry::Vacant(entry) => {
+                        entry.insert(state_id);
+                        small_state_indices.push(next_table_index);
+                    }
+                }
+
+                symbols_by_value.clear();
+
+                terminal_entries.clear();
+                terminal_entries
+                    .extend(state.terminal_entries.iter(&self.parse_table.symbol_lists));
+                terminal_entries.sort_unstable_by_key(|e| self.symbol_order.get(e.0));
+
+                // In a given parse state, many lookahead symbols have the same actions.
+                // So in the "small state" representation, group symbols by their action
+                // in order to avoid repeating the action.
+                for (symbol, entry) in &terminal_entries {
+                    let entry_id = Self::get_parse_action_list_id(
+                        **entry,
+                        &self.parse_table.action_lists,
+                        &mut parse_table_entries,
+                        &mut next_parse_action_list_index,
+                    );
+                    symbols_by_value
+                        .entry((entry_id, SymbolType::Terminal))
+                        .or_default()
+                        .push(**symbol);
+                }
+                for (symbol, action) in state.nonterminal_entries.iter() {
+                    let target_state = action.target_state(state_id);
+                    symbols_by_value
+                        .entry((target_state, SymbolType::NonTerminal))
+                        .or_default()
+                        .push(*symbol);
+                }
+
+                let mut values_with_symbols = symbols_by_value.drain().collect::<Vec<_>>();
+                values_with_symbols.sort_unstable_by_key(|((value, kind), symbols)| {
+                    (symbols.len(), *kind, *value, symbols[0])
+                });
+
+                add_line!(
+                    self,
+                    "[{next_table_index}] = {},",
+                    values_with_symbols.len()
+                );
+                indent!(self);
+                next_table_index += 1;
+
+                for ((value, kind), symbols) in &mut values_with_symbols {
+                    next_table_index += 2 + symbols.len();
+                    if *kind == SymbolType::NonTerminal {
+                        add_line!(self, "STATE({value}), {},", symbols.len());
+                    } else {
+                        add_line!(self, "ACTIONS({value}), {},", symbols.len());
+                    }
+
+                    symbols.sort_unstable();
+                    indent!(self);
+                    for symbol in symbols {
+                        add_line!(self, "{},", self.symbol_ids[symbol]);
+                    }
+                    dedent!(self);
+                }
+
+                dedent!(self);
+            }
+
+            dedent!(self);
+            add_line!(self, "}};");
+            add_line!(self, "");
+
+            add_line!(
+                self,
+                "static const uint32_t ts_small_parse_table_map[] = {{"
+            );
+            indent!(self);
+            for (i, table_index) in (self.large_state_count..).zip(small_state_indices) {
+                add_line!(self, "[SMALL_STATE({i})] = {table_index},");
+            }
+            dedent!(self);
+            add_line!(self, "}};");
+            add_line!(self, "");
+        }
         if next_parse_action_list_index >= u32::from(u16::MAX) {
             Err(RenderError::ParseTable(
                 next_parse_action_list_index as usize,
@@ -1415,140 +1547,6 @@ impl Generator {
         self.add_parse_action_list(parse_table_entries);
 
         Ok(())
-    }
-
-    fn add_small_parse_table(
-        &mut self,
-        parse_table_entries: &mut FxHashMap<ActionListId, u32>,
-        next_parse_action_list_index: &mut u32,
-    ) {
-        if self.large_state_count >= self.parse_table.states.len() {
-            return;
-        }
-
-        add_line!(self, "static const uint16_t ts_small_parse_table[] = {{");
-        indent!(self);
-
-        let mut next_table_index = 0;
-        let mut small_state_indices = Vec::with_capacity(
-            self.parse_table
-                .states
-                .len()
-                .saturating_sub(self.large_state_count),
-        );
-        let mut small_state_rows =
-            FxHashMap::<Vec<((u32, SymbolType), Vec<Symbol>)>, usize>::default();
-        let mut symbols_by_value = FxHashMap::<(u32, SymbolType), Vec<Symbol>>::default();
-        let mut terminal_entries = Vec::<(Symbol, ActionListId)>::new();
-
-        for state_index in self.large_state_count..self.parse_table.states.len() {
-            let state = &self.parse_table.states[state_index];
-            symbols_by_value.clear();
-
-            terminal_entries.clear();
-            terminal_entries.extend(
-                state
-                    .terminal_entries
-                    .iter(&self.parse_table.symbol_lists)
-                    .map(|(&s, &a)| (s, a)),
-            );
-            terminal_entries.sort_unstable_by_key(|(s, _)| self.symbol_order.get(s));
-
-            // In a given parse state, many lookahead symbols have the same actions.
-            // So in the "small state" representation, group symbols by their action
-            // in order to avoid repeating the action.
-            for &(symbol, entry) in &terminal_entries {
-                let entry_id = Self::get_parse_action_list_id(
-                    entry,
-                    &self.parse_table.action_lists,
-                    parse_table_entries,
-                    next_parse_action_list_index,
-                );
-                symbols_by_value
-                    .entry((entry_id, SymbolType::Terminal))
-                    .or_default()
-                    .push(symbol);
-            }
-            for (symbol, action) in state.nonterminal_entries.iter() {
-                let state_id = match action {
-                    GotoAction::Goto(i) => *i,
-                    GotoAction::ShiftExtra => state_index as u32,
-                };
-                symbols_by_value
-                    .entry((state_id, SymbolType::NonTerminal))
-                    .or_default()
-                    .push(*symbol);
-            }
-
-            let mut values_with_symbols = symbols_by_value.drain().collect::<Vec<_>>();
-            for (_, symbols) in &mut values_with_symbols {
-                symbols.sort_unstable();
-            }
-            values_with_symbols.sort_unstable_by_key(|((value, kind), symbols)| {
-                (symbols.len(), *kind, *value, symbols[0])
-            });
-
-            if let Some(&existing_index) = small_state_rows.get(&values_with_symbols) {
-                small_state_indices.push(existing_index);
-                continue;
-            }
-
-            let row_index = next_table_index;
-            small_state_indices.push(row_index);
-            self.add_small_parse_table_row(&mut next_table_index, &values_with_symbols);
-            small_state_rows.insert(values_with_symbols, row_index);
-        }
-
-        dedent!(self);
-        add_line!(self, "}};");
-        add_line!(self, "");
-
-        add_line!(
-            self,
-            "static const uint32_t ts_small_parse_table_map[] = {{"
-        );
-        indent!(self);
-        for i in self.large_state_count..self.parse_table.states.len() {
-            add_line!(
-                self,
-                "[SMALL_STATE({i})] = {},",
-                small_state_indices[i - self.large_state_count]
-            );
-        }
-        dedent!(self);
-        add_line!(self, "}};");
-        add_line!(self, "");
-    }
-
-    fn add_small_parse_table_row(
-        &mut self,
-        next_table_index: &mut usize,
-        values_with_symbols: &[((u32, SymbolType), Vec<Symbol>)],
-    ) {
-        add_line!(
-            self,
-            "[{next_table_index}] = {},",
-            values_with_symbols.len()
-        );
-        indent!(self);
-        *next_table_index += 1;
-
-        for ((value, kind), symbols) in values_with_symbols {
-            *next_table_index += 2 + symbols.len();
-            if *kind == SymbolType::NonTerminal {
-                add_line!(self, "STATE({value}), {},", symbols.len());
-            } else {
-                add_line!(self, "ACTIONS({value}), {},", symbols.len());
-            }
-
-            indent!(self);
-            for symbol in symbols {
-                add_line!(self, "{},", self.symbol_ids[symbol]);
-            }
-            dedent!(self);
-        }
-
-        dedent!(self);
     }
 
     fn add_parse_action_list(&mut self, parse_table_entries: Vec<(u32, ActionListId)>) {
