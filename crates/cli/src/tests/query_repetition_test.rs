@@ -451,7 +451,8 @@ fn test_captures_on_repeated_branch_that_starts_with_repeated_predicate() {
             let language = get_language("json");
             let pattern = "(document [((((#set! a b))*)+ (number)) @g (string)] (true))";
             let matches = captures_by_match(&language, pattern, "1 2 true");
-            assert!(matches.concat().contains(&"g 1".to_string()), "{matches:?}");
+            let mut captures = matches.iter().flatten();
+            assert!(captures.any(|capture| capture == "g 1"), "{matches:?}");
         },
     );
 }
