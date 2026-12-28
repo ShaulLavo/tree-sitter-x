@@ -179,6 +179,8 @@ typedef struct {
   uint16_t step_index;
 } StepOffset;
 
+typedef Array(uint32_t) StepIndexArray;
+
 /*
  * QueryState - The state of an in-progress match of a particular pattern
  * in a query. While executing, a `TSQueryCursor` must keep track of a number
@@ -2177,6 +2179,29 @@ static inline bool analysis_next_lookahead(
   return false;
 }
 
+// Determine if a step is what remains of a repetition that had nothing to repeat.
+static inline bool ts_query__is_empty_step(const TSQuery *self, uint32_t step_index) {
+  const QueryStep *step = array_get(&self->steps, step_index);
+  return (
+    step->is_pass_through &&
+    step->alternative_index == step_index + 1 &&
+    !step->alternative_is_skip
+  );
+}
+
+// Return the first step to analyze for a parent's children. If a repetition had nothing to
+// repeat, then its step comes first but matches no node, so start with the step after it.
+static uint32_t ts_query__first_child_step(const TSQuery *self, uint32_t parent_step_index) {
+  uint16_t parent_depth = array_get(&self->steps, parent_step_index)->depth;
+  uint32_t step_index = parent_step_index + 1;
+  for (;;) {
+    if (!ts_query__is_empty_step(self, step_index)) return step_index;
+    uint16_t next_depth = array_get(&self->steps, step_index + 1)->depth;
+    if (next_depth == PATTERN_DONE_MARKER || next_depth <= parent_depth) return step_index;
+    step_index++;
+  }
+}
+
 static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
   Array(uint16_t) non_rooted_pattern_start_steps = array_new();
   for (uint32_t i = 0; i < self->pattern_map.size; i++) {
@@ -2472,12 +2497,13 @@ static bool ts_query__analyze_patterns(TSQuery *self, uint32_t *error_offset) {
     // Initialize an analysis state at every parse state in the table where
     // this parent symbol can occur.
     AnalysisSubgraph *subgraph = array_get(&subgraphs, subgraph_index);
+    uint32_t first_child_step_index = ts_query__first_child_step(self, parent_step_index);
     analysis_state_set__clear(&analysis.states, &analysis.state_pool);
     analysis_state_set__clear(&analysis.deeper_states, &analysis.state_pool);
     for (uint32_t j = 0; j < subgraph->start_states.size; j++) {
       TSStateId parse_state = *array_get(&subgraph->start_states, j);
       analysis_state_set__push(&analysis.states, &analysis.state_pool, &((AnalysisState) {
-        .step_index = parent_step_index + 1,
+        .step_index = first_child_step_index,
         .stack = {
           [0] = {
             .parse_state = parse_state,
@@ -2948,6 +2974,27 @@ static TSQueryError ts_query__parse_predicate(
   return 0;
 }
 
+// A repetition ends with a pass-through step, whose alternative goes back to the start of
+// the repeated content. Predicates do not add steps, so the content can have no steps at
+// all. The alternative is then the pass-through step itself.
+static inline bool ts_query__is_repeat_step(const TSQuery *self, uint32_t step_index) {
+  const QueryStep *step = array_get(&self->steps, step_index);
+  return step->is_pass_through && step->alternative_index <= step_index;
+}
+
+static uint32_t ts_query__repeat_content_start(const TSQuery *self, uint32_t step_index) {
+  for (;;) {
+    uint32_t start_index = array_get(&self->steps, step_index)->alternative_index;
+    if (!ts_query__is_repeat_step(self, step_index) || start_index == step_index) return step_index;
+    step_index = start_index;
+  }
+}
+
+static uint32_t ts_query__skip_repeat_steps(const TSQuery *self, uint32_t step_index, uint32_t end) {
+  while (step_index < end && ts_query__is_repeat_step(self, step_index)) step_index++;
+  return step_index;
+}
+
 // A pattern can start at its first step, or at any step reached from there by
 // following alternatives. Return the start step after the given one, or an index
 // that is at least `end` if there are no more before `end`. That index is `UINT32_MAX`
@@ -2957,21 +3004,29 @@ static TSQueryError ts_query__parse_predicate(
 // The pattern then continues after the repetition. The repetition's own alternative
 // goes back to a step that was already visited.
 static uint32_t ts_query__next_start_step(const TSQuery *self, uint32_t step_index, uint32_t end) {
-  uint32_t next_index = array_get(&self->steps, step_index)->alternative_index;
-  if (next_index == NONE) return UINT32_MAX;
-  while (next_index < end && array_get(&self->steps, next_index)->is_pass_through) next_index++;
-  return next_index;
+  uint32_t next_index = step_index;
+  if (!ts_query__is_repeat_step(self, step_index)) {
+    next_index = array_get(&self->steps, step_index)->alternative_index;
+    if (next_index == NONE) return UINT32_MAX;
+  }
+  return ts_query__skip_repeat_steps(self, next_index, end);
 }
 
 // Return the start step after the given one that a pattern's field or capture applies to.
 //
-// This stops at a repetition within an alternation. Such a repetition loops back to a copy
-// of its first step, so queries like this already worked when its content could be empty,
-// and the steps after the repetition did not get the field or capture.
+// Unlike `ts_query__next_start_step`, this stops at the end of a repetition within an
+// alternation. In `[(a) (((b)?)+ (c))] @x`, the group's first node is `c` if there is no `b`,
+// and `@x` is missing then. But a step cannot tell whether a `b` came before it, so going on
+// would capture both the `b` and the `c` as `@x` if there is one.
 static uint32_t ts_query__next_labeled_step(const TSQuery *self, uint32_t step_index) {
   uint32_t next_index = array_get(&self->steps, step_index)->alternative_index;
-  if (next_index == NONE || next_index <= step_index) return UINT32_MAX;
-  if (next_index < self->steps.size && array_get(&self->steps, next_index)->is_inside_alternation) {
+  if (ts_query__is_repeat_step(self, step_index)) {
+    if (next_index < step_index) return UINT32_MAX;
+  } else if (
+    next_index < self->steps.size &&
+    ts_query__is_repeat_step(self, next_index) &&
+    array_get(&self->steps, next_index)->is_inside_alternation
+  ) {
     return next_index;
   }
   return ts_query__next_start_step(self, step_index, self->steps.size);
@@ -3006,17 +3061,52 @@ static void ts_query__push_loop_step(TSQuery *self, uint32_t step_index, uint16_
   array_push(&self->steps, redirect);
 }
 
+// Find all of the steps that match a node and can come first when matching the steps from
+// `start_index` up to `end`. Return whether `end` can be reached without matching a node.
+static bool ts_query__find_start_steps(
+  const TSQuery *self,
+  uint32_t start_index,
+  uint32_t end,
+  StepIndexArray *start_steps
+) {
+  array_clear(start_steps);
+  array_push(start_steps, start_index);
+
+  // Every step only leads to later steps here, and the indices are sorted.
+  uint32_t i = 0;
+  while (i < start_steps->size) {
+    uint32_t step_index = *array_get(start_steps, i);
+    if (step_index == end) {
+      array_erase(start_steps, i);
+      return true;
+    }
+
+    const QueryStep *step = array_get(&self->steps, step_index);
+    uint32_t alternative_index = step->alternative_index;
+    if (alternative_index > step_index && alternative_index <= end) {
+      array_insert_sorted_by(start_steps, , alternative_index);
+    }
+    if (step->is_pass_through) {
+      uint32_t next_index = step_index + 1;
+      array_insert_sorted_by(start_steps, , next_index);
+    }
+    if (step->is_pass_through || step->is_dead_end) {
+      array_erase(start_steps, i);
+    } else {
+      i++;
+    }
+  }
+  return false;
+}
+
 // If a repetition's content can be empty, then its start steps lead to its end without
 // matching a node, and its end leads back to them. Break this cycle by making the
 // repetition loop back to copies of the start steps that cannot skip all of the content.
-// This loses no matches, because an empty iteration changes nothing.
-static void ts_query__break_empty_loop(TSQuery *self, uint32_t repeat_index) {
+// This loses no matches, because an empty iteration changes nothing. If the content has no
+// start steps, then there is nothing to repeat, and the pattern continues at the next step.
+static void ts_query__break_empty_loop(TSQuery *self, uint32_t repeat_index, StepIndexArray *start_steps) {
   uint32_t start_index = array_get(&self->steps, repeat_index)->alternative_index;
-  uint32_t step_index = start_index;
-  while (step_index < repeat_index) {
-    step_index = ts_query__next_start_step(self, step_index, repeat_index);
-  }
-  if (step_index != repeat_index) return;
+  if (!ts_query__find_start_steps(self, start_index, repeat_index, start_steps)) return;
 
   // When all of the content is skipped, the next step to match is the one after the
   // repetition, so a skip must see that step's depth.
@@ -3024,16 +3114,57 @@ static void ts_query__break_empty_loop(TSQuery *self, uint32_t repeat_index) {
   while (array_get(&self->steps, next_index)->is_pass_through) next_index++;
   uint16_t next_depth = array_get(&self->steps, next_index)->depth;
   QueryStep *repeat_step = array_get(&self->steps, repeat_index);
+
+  if (start_steps->size == 0) {
+    repeat_step->depth = next_depth == PATTERN_DONE_MARKER ? 0 : next_depth;
+    repeat_step->alternative_index = repeat_index + 1;
+    return;
+  }
+
   if (next_depth != PATTERN_DONE_MARKER) repeat_step->depth = next_depth;
   repeat_step->alternative_index = self->steps.size;
-
-  step_index = start_index;
-  while (step_index < repeat_index) {
-    uint32_t next_start_index = ts_query__next_start_step(self, step_index, repeat_index);
-    bool is_last = next_start_index == repeat_index;
+  for (uint32_t i = 0; i < start_steps->size; i++) {
+    bool is_last = i + 1 == start_steps->size;
+    uint32_t step_index = *array_get(start_steps, i);
     ts_query__push_loop_step(self, step_index, is_last ? NONE : self->steps.size + 2);
-    step_index = next_start_index;
   }
+}
+
+// Within alternations, fix up quantifier loop-backs. When a branch of an
+// alternation has a + or * quantifier, the quantifier's pass_through step
+// loops back to the branch's first step. However, the alternation linking
+// assigns that same step's `alternative_index` to point to the _next_ branch.
+// This causes the quantifier loop to incorrectly explore other alternation branches,
+// when a quantified branch matches, loops back, and then fails to match. To correct
+// this, we create "clean" copies of the branches' first steps without the link to the
+// next branch. After a quantified branch matches, it loops back to the cleaned copy.
+//
+// Return false if this repetition's target has no alternative to remove.
+static bool ts_query__clean_loop_in_alternation(TSQuery *self, uint32_t repeat_index, uint32_t end) {
+  QueryStep *repeat_step = array_get(&self->steps, repeat_index);
+  if (!repeat_step->is_inside_alternation) return false;
+
+  // Check if the target has a forward alternative from alternation linking
+  uint32_t target_index = repeat_step->alternative_index;
+  uint32_t target_alternative_index = array_get(&self->steps, target_index)->alternative_index;
+  if (target_alternative_index <= target_index || target_alternative_index >= end) return false;
+  if (ts_query__is_empty_step(self, target_index)) return false;
+
+  repeat_step->alternative_index = self->steps.size;
+  ts_query__push_loop_step(self, target_index, NONE);
+  return true;
+}
+
+// Once all of a pattern's steps are linked, fix up its repetitions. `end` is the pattern's
+// final step. Steps that are added here come after it.
+static void ts_query__finish_repetitions(TSQuery *self, uint32_t start, uint32_t end) {
+  StepIndexArray start_steps = array_new();
+  for (uint32_t i = start; i < end; i++) {
+    if (!ts_query__is_repeat_step(self, i)) continue;
+    if (ts_query__clean_loop_in_alternation(self, i, end)) continue;
+    ts_query__break_empty_loop(self, i, &start_steps);
+  }
+  array_delete(&start_steps);
 }
 
 // Read one S-expression pattern from the stream, and incorporate it into
@@ -3404,9 +3535,12 @@ static TSQueryError ts_query__parse_pattern(
           is_inside_alternation,
           &child_capture_quantifiers
         );
-        // In the event we only parsed a predicate, meaning no new steps were added,
-        // then subtract one so we're not indexing past the end of the array
-        if (step_index == self->steps.size) step_index--;
+        // In the event we only parsed a predicate, meaning no new steps were added, then use
+        // the step before it, or the start of the repetition which ends there.
+        if (step_index == self->steps.size) {
+          step_index--;
+          step_index = ts_query__repeat_content_start(self, step_index);
+        }
         if (e == PARENT_DONE) {
           if (stream->next == ')') {
             if (child_is_immediate) {
@@ -3445,7 +3579,12 @@ static TSQueryError ts_query__parse_pattern(
 
         capture_quantifiers_add_all(capture_quantifiers, &child_capture_quantifiers);
 
-        last_child_step_index = step_index;
+        // A repetition of predicates matches no nodes, so an end anchor applies to the
+        // child before it, if there is one.
+        bool matches_nodes = ts_query__skip_repeat_steps(self, step_index, self->steps.size) < self->steps.size;
+        if (matches_nodes || last_child_step_index == 0) {
+          last_child_step_index = step_index;
+        }
         child_is_immediate = false;
         capture_quantifiers_clear(&child_capture_quantifiers);
       }
@@ -3604,31 +3743,23 @@ static TSQueryError ts_query__parse_pattern(
     }
   }
 
-  QueryStep repeat_step;
-  switch (quantifier) {
-    case TSQuantifierOneOrMore:
-      repeat_step = query_step__new(WILDCARD_SYMBOL, depth, false);
-      repeat_step.is_inside_alternation = is_inside_alternation;
-      repeat_step.alternative_index = starting_step_index;
-      repeat_step.is_pass_through = true;
-      array_push(&self->steps, repeat_step);
-      break;
-    case TSQuantifierZeroOrMore:
-      repeat_step = query_step__new(WILDCARD_SYMBOL, depth, false);
-      repeat_step.is_inside_alternation = is_inside_alternation;
-      repeat_step.alternative_index = starting_step_index;
-      repeat_step.is_pass_through = true;
-      array_push(&self->steps, repeat_step);
+  // If there is no step to make optional, add one that matches nothing, like a repetition of
+  // nothing. This way, the pattern can still be the branch of an alternation.
+  bool has_steps = starting_step_index < self->steps.size;
+  bool is_repeated = quantifier == TSQuantifierOneOrMore || quantifier == TSQuantifierZeroOrMore;
+  if (is_repeated || (quantifier == TSQuantifierZeroOrOne && !has_steps)) {
+    QueryStep repeat_step = query_step__new(WILDCARD_SYMBOL, depth, false);
+    repeat_step.is_inside_alternation = is_inside_alternation;
+    repeat_step.alternative_index = starting_step_index;
+    repeat_step.is_pass_through = true;
+    array_push(&self->steps, repeat_step);
+  }
 
-      // Note that having just been pushed, `repeat_step` occupies slot
-      // `self->steps.size - 1`.
-      ts_query__make_optional(self, starting_step_index, self->steps.size - 1);
-      break;
-    case TSQuantifierZeroOrOne:
-      ts_query__make_optional(self, starting_step_index, self->steps.size);
-      break;
-    default:
-      break;
+  // The step that ends a repetition is not part of the content that can be skipped.
+  if (quantifier == TSQuantifierZeroOrMore) {
+    ts_query__make_optional(self, starting_step_index, self->steps.size - 1);
+  } else if (quantifier == TSQuantifierZeroOrOne && has_steps) {
+    ts_query__make_optional(self, starting_step_index, self->steps.size);
   }
 
   capture_quantifiers_mul(capture_quantifiers, quantifier);
@@ -3708,6 +3839,7 @@ TSQuery *ts_query_new(
 
     // Maintain a map that can look up patterns for a given root symbol.
     uint32_t wildcard_root_alternative_index = UINT32_MAX;
+    start_step_index = ts_query__skip_repeat_steps(self, start_step_index, self->steps.size);
     for (;;) {
       QueryStep *step = array_get(&self->steps, start_step_index);
 
@@ -3733,7 +3865,11 @@ TSQuery *ts_query_new(
       for (uint32_t step_index = start_step_index + 1; step_index < self->steps.size; step_index++) {
         QueryStep *child_step = array_get(&self->steps, step_index);
         if (child_step->is_dead_end) break;
-        if (child_step->depth == start_depth) {
+        // If a repetition's content starts later but did not end this loop, it has no nodes.
+        bool repeats_nothing =
+          ts_query__is_repeat_step(self, step_index) &&
+          child_step->alternative_index > start_step_index;
+        if (child_step->depth == start_depth && !repeats_nothing) {
           is_rooted = false;
           break;
         }
@@ -3761,48 +3897,7 @@ TSQuery *ts_query_new(
       }
     }
 
-    // Fix up quantifier loop-backs. Outside of alternations, only a repetition whose
-    // content can be empty needs this.
-    //
-    // Within alternations, all of them can need it. When a branch of an
-    // alternation has a + or * quantifier, the quantifier's pass_through step
-    // loops back to the branch's first step. However, the alternation linking
-    // assigns that same step's `alternative_index` to point to the _next_ branch.
-    // This causes the quantifier loop to incorrectly explore other alternation branches,
-    // when a quantified branch matches, loops back, and then fails to match. To correct
-    // this, we create "clean" copies of the branches' first steps without the link to the
-    // next branch. After a quantified branch matches, it loops back to the cleaned copy.
-    {
-      uint32_t pat_start = pattern->steps.offset;
-      uint32_t pat_end = pat_start + pattern->steps.length - 1; // exclude DONE
-
-      for (uint32_t i = pat_start; i < pat_end; i++) {
-        QueryStep *s = array_get(&self->steps, i);
-        // Ensure this step is a pass_through with a _backward_ alternative (a quantifier loop-back)
-        if (!s->is_pass_through || s->alternative_index == NONE || s->alternative_index >= i) continue;
-        if (!s->is_inside_alternation) {
-          ts_query__break_empty_loop(self, i);
-          continue;
-        }
-
-        uint32_t target_idx = s->alternative_index;
-        QueryStep *target = array_get(&self->steps, target_idx);
-
-        // Check if the target has a forward alternative from alternation linking
-        uint16_t target_alt_index = target->alternative_index;
-        if (target_alt_index == NONE
-            || target_alt_index <= target_idx || target_alt_index >= pat_end) continue;
-
-        // Create a clean copy of the target step without the alternation alternative.
-        uint32_t copy_idx = self->steps.size;
-        ts_query__push_loop_step(self, target_idx, NONE);
-
-        // Update the pass_through to loop back to the copy. Reacquire `s` since
-        // `self->steps` may have been reallocated.
-        s = array_get(&self->steps, i);
-        s->alternative_index = copy_idx;
-      }
-    }
+    ts_query__finish_repetitions(self, pattern->steps.offset, pattern->steps.offset + pattern->steps.length - 1);
   }
 
   #ifdef DEBUG_DUMP_STEPS
@@ -5406,13 +5501,15 @@ static inline bool ts_query_cursor__advance(
                     // `B` match anywhere).
                     copy->skipped_quantifier = skip_target->depth == child_step->depth;
                   } else if (
+                    child_state->step_index > 0 &&
                     array_get(&self->query->steps, child_state->step_index - 1)->depth <
                     child_step->depth
                   ) {
                     // The skipped step was the parent's first child pattern and carried a
                     // leading *boundary* anchor (`(P . Q* Y)`). Transfer the first-child
                     // requirement to the skip target so it survives the empty run: `Y`
-                    // must still be the parent's first named child.
+                    // must still be the parent's first named child. The query's very first
+                    // step has no parent.
                     copy->seeking_immediate_match = true;
                   }
                   // Otherwise the skipped step carried a leading *between* anchor

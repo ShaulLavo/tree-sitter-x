@@ -1,4 +1,5 @@
-//! Repetitions whose content can match zero nodes, such as `((a)?)+`.
+//! Repetitions whose content can match zero nodes, such as `((a)?)+`, or has no node patterns
+//! at all, such as `((#set! a b))+`.
 //!
 //! These queries used to loop forever, either when they were created or when they were run.
 use tree_sitter::{Language, Parser, Query, QueryCursor};
@@ -258,6 +259,169 @@ fn test_capture_on_alternation_with_repeated_optional_pattern() {
                     "(document [(string) (((number)? @n)+ (null) @z)] @v)",
                     "null true",
                     &[&["z null"]],
+                ),
+            ]);
+        },
+    );
+}
+
+/// Groups that have no node patterns, repeated or made optional.
+const REPEATED_PREDICATES: [&str; 9] = [
+    "((#set! a b))+",
+    "((#set! a b))?",
+    "(((#set! a b))+)+",
+    "(((#set! a b))?)+",
+    "(((#set! a b))+)?",
+    "(((#set! a b))? ((#set! a b))+)+",
+    "((#set! a b) (#set! a b))+",
+    "[(#set! a b)]+",
+    "[((#set! a b))]?",
+];
+
+#[test]
+fn test_repeated_predicate_is_the_same_as_the_predicate() {
+    run_with_hang_limit(
+        &test_name!(test_repeated_predicate_is_the_same_as_the_predicate),
+        || {
+            // In each context, `X` stands for the group with the predicate.
+            let contexts = [
+                "X",
+                "(X (number) @n)",
+                "(X (number) @n) @g",
+                "((number) @n X)",
+                "((number) @n X (null) @z)",
+                "((number) @n X . (null) @z)",
+                "((number)* @n X (null) @z)",
+                "(document X)",
+                "(document X (number) @n)",
+                "(document (number) @n X)",
+                "(document (number) @n X .)",
+                "(document (number) @n X . (null) @z)",
+                "(document . X (number) @n)",
+                "(document (number)? @n X (null)? @z)",
+                "(document (number X) @n)",
+                "(document (array X !key) @a X . (null) @z)",
+                "(document (array (number)? @n X) @a . (null) @z)",
+                "(pair X key: (string) @k)",
+                "(pair key: (string) @k X value: (_) @v)",
+                "(pair key: (X (string) @k))",
+                "(pair key: X value: (_) @v)",
+            ];
+            let sources = [
+                "1 2 null 3 true null",
+                "[1] null [] true null 4",
+                r#"{"a": 1, "b": null} null"#,
+            ];
+
+            allocations::record(|| {
+                let language = get_language("json");
+                for context in contexts {
+                    let reference = context.replace('X', "((#set! a b))");
+                    for predicate in REPEATED_PREDICATES {
+                        let pattern = context.replace('X', predicate);
+                        for source in sources {
+                            assert_same_results(&language, &pattern, &reference, source);
+                        }
+                    }
+                }
+            });
+        },
+    );
+}
+
+#[test]
+fn test_repeated_group_with_optional_pattern_and_predicate() {
+    run_with_hang_limit(
+        &test_name!(test_repeated_group_with_optional_pattern_and_predicate),
+        || {
+            for predicate in REPEATED_PREDICATES {
+                for pattern in [
+                    "(document ((number)? @n X)+)",
+                    "(document ((number)? @n X @x)+)",
+                    "(document (X (number)? @n)+)",
+                    "(document (X (number)? @n X)*)",
+                    "(document [(string) (X (number)? @n)+])",
+                    "(document [(string) ((number)? @n X)+])",
+                ] {
+                    let pattern = pattern.replace('X', predicate);
+                    assert_captures(&[
+                        (&pattern, "1 2 null 3", &[&["n 1", "n 2"], &["n 3"]]),
+                        (&pattern, "null", &[]),
+                    ]);
+                }
+            }
+            assert_captures(&[
+                (
+                    "(document ((number) @n (#eq? @n \"2\") ((#eq? @n \"2\"))+))",
+                    "1 2 3",
+                    &[&["n 2"]],
+                ),
+                // A group's capture applies to its first node, which is after the predicate.
+                (
+                    "(document [(string) (((#set! a b))+ (number)) @x (null)])",
+                    "1 2",
+                    &[&["x 1"], &["x 2"]],
+                ),
+                (
+                    "(document [(string) (((#set! a b))+ (number))] @x)",
+                    "1 2",
+                    &[&["x 1"], &["x 2"]],
+                ),
+            ]);
+        },
+    );
+}
+
+/// A branch without node patterns matches nothing, and does not hide the branches after it.
+#[test]
+fn test_alternation_with_repeated_predicate() {
+    run_with_hang_limit(
+        &test_name!(test_alternation_with_repeated_predicate),
+        || {
+            for predicate in ["((#set! a b))*", "((#set! a b))+", "((#set! a b))?"] {
+                for (pattern, source, expected) in [
+                    (
+                        "[(number) @n X (string) @c]",
+                        r#""s" 1 "t""#,
+                        &[&[r#"c "s""#][..], &["n 1"], &[r#"c "t""#]][..],
+                    ),
+                    ("[X (number) @n]", r#""s" 1 2"#, &[&["n 1"], &["n 2"]]),
+                    ("[(number) @n X]", r#""s" 1 2"#, &[&["n 1"], &["n 2"]]),
+                    ("(document [X (number) @n])", "1 null", &[&["n 1"]]),
+                    (
+                        "(document [(number) @n X] (string) @c)",
+                        r#"1 "t""#,
+                        &[&["n 1", r#"c "t""#]],
+                    ),
+                    (
+                        "(document (number) @n [X X]+ (string) @c)",
+                        r#"1 "t""#,
+                        &[&["n 1", r#"c "t""#]],
+                    ),
+                ] {
+                    assert_captures(&[(&pattern.replace('X', predicate), source, expected)]);
+                }
+            }
+        },
+    );
+}
+
+/// The anchor in the group is on the very first step of the query.
+#[test]
+fn test_optional_group_that_starts_with_predicate_and_anchor() {
+    run_with_hang_limit(
+        &test_name!(test_optional_group_that_starts_with_predicate_and_anchor),
+        || {
+            assert_captures(&[
+                (
+                    "((#set! a b) . (number) @n)*",
+                    "1 2 null",
+                    &[&["n 1", "n 2"]],
+                ),
+                (
+                    "((#set! a b) . (number) @n)?",
+                    "1 2 null",
+                    &[&["n 1"], &["n 2"]],
                 ),
             ]);
         },

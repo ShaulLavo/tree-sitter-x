@@ -1,5 +1,6 @@
 use std::{
     env,
+    io::Read,
     os::raw::c_void,
     process::{Stdio, abort},
     thread,
@@ -31,6 +32,10 @@ pub fn run_with_hang_limit(test_name: &str, body: impl FnOnce()) {
         .spawn()
         .unwrap();
 
+    // A child that fills a pipe waits until it is read, so read while the child runs.
+    let stdout = read_in_background(child.stdout.take().unwrap());
+    let stderr = read_in_background(child.stderr.take().unwrap());
+
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() && start.elapsed() < HANG_LIMIT {
         thread::sleep(Duration::from_millis(10));
@@ -40,15 +45,22 @@ pub fn run_with_hang_limit(test_name: &str, body: impl FnOnce()) {
         child.kill().unwrap();
     }
 
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let status = child.wait().unwrap();
+    let stdout = stdout.join().unwrap();
+    let stderr = stderr.join().unwrap();
     assert!(!is_hanging, "{test_name} hangs\n{stdout}\n{stderr}");
     assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{test_name} failed ({})\n{stdout}\n{stderr}",
-        output.status
+        status.success() && stdout.contains("1 passed"),
+        "{test_name} failed ({status})\n{stdout}\n{stderr}"
     );
+}
+
+fn read_in_background(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        pipe.read_to_end(&mut output).unwrap();
+        String::from_utf8_lossy(&output).into_owned()
+    })
 }
 
 fn limit_allocation_size() {
@@ -68,4 +80,19 @@ unsafe extern "C" fn limited_realloc(ptr: *mut c_void, size: usize) -> *mut c_vo
         abort();
     }
     unsafe { allocations::ts_record_realloc(ptr, size) }
+}
+
+#[test]
+fn test_hang_limit_allows_more_output_than_a_pipe_holds() {
+    let test_name = concat!(
+        "tests::helpers::hang_limit::",
+        "test_hang_limit_allows_more_output_than_a_pipe_holds"
+    );
+    run_with_hang_limit(test_name, || {
+        let line = "x".repeat(1024);
+        for _ in 0..1024 {
+            println!("{line}");
+            eprintln!("{line}");
+        }
+    });
 }
