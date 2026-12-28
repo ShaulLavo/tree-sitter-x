@@ -56,6 +56,7 @@ void ts_tree_cursor_current_status(
   uint32_t *supertype_count
 );
 
+bool ts_tree_cursor_ancestor_has_later_named_siblings(const TSTreeCursor *_self, uint32_t level);
 TreeCursorStep ts_tree_cursor_goto_first_child_internal(TSTreeCursor *_self);
 TreeCursorStep ts_tree_cursor_goto_next_sibling_internal(TSTreeCursor *_self);
 

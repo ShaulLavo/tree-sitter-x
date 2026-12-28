@@ -237,8 +237,15 @@ describe('compact linear query capture serialization (S15)', () => {
     expect(stats400.chainedChunkCount).toBeGreaterThan(100);
     expect(stats400.totalWords / stats100.totalWords).toBeLessThan(4.5);
 
-    const caps = q.captures(tree400.rootNode);
-    expect(summarizeCaptures(caps)).toEqual(upstreamCaptures(pattern, code400));
+    const captures = summarizeCaptures(q.captures(tree400.rootNode));
+    const upstreamItems = upstreamCaptures(pattern, code400);
+    const matches = q.matches(tree400.rootNode);
+    expect(matches).toHaveLength(1);
+    expect(captures).toEqual(summarizeCaptures(matches[0].captures));
+    expect(captures).toHaveLength(400);
+    // Upstream also returns the first item for each of the shorter matches that this one replaces.
+    const repeated = Array.from({ length: 399 }, () => captures[0]);
+    expect(upstreamItems).toEqual(repeated.concat(captures));
   });
 
   it('handles forked parents discarded before child emits and reclaims repeated dead forks', () => {

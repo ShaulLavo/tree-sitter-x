@@ -5,7 +5,8 @@ use tree_sitter::{
     Language, Node, Parser, Point, Query, QueryCapture, QueryCursor, QueryMatch, Tree, TreeCursor,
 };
 
-use crate::fuzz::random::Rand;
+use super::fixtures::get_language;
+use crate::fuzz::{allocations, random::Rand};
 
 #[derive(Debug)]
 pub struct Pattern<'a> {
@@ -341,6 +342,58 @@ pub fn collect_matches<'a>(
         ));
     }
     result
+}
+
+fn parse(language: &Language, source: &str) -> Tree {
+    let mut parser = Parser::new();
+    parser.set_language(language).unwrap();
+    parser.parse(source, None).unwrap()
+}
+
+fn join_captures(captures: &[(&str, &str)]) -> Vec<String> {
+    let texts = captures.iter().map(|(name, text)| format!("{name} {text}"));
+    texts.collect()
+}
+
+/// The captures of each match, without the empty matches of patterns that can match nothing.
+fn captures_by_match(language: &Language, pattern: &str, source: &str) -> Vec<Vec<String>> {
+    println!("pattern: {pattern}, source: {source}");
+    let query = Query::new(language, pattern).unwrap();
+    let tree = parse(language, source);
+    let mut cursor = QueryCursor::new();
+    let matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    collect_matches(matches, &query, source)
+        .into_iter()
+        .map(|(_, captures)| join_captures(&captures))
+        .filter(|captures| !captures.is_empty())
+        .collect()
+}
+
+/// Check the captures of queries for JSON documents. Each row has a pattern, a source, and the
+/// captures of each match, as a name and the captured text.
+pub fn assert_captures(rows: &[(&str, &str, &[&[&str]])]) {
+    allocations::record(|| {
+        let language = get_language("json");
+        for (pattern, source, expected) in rows {
+            let actual = captures_by_match(&language, pattern, source);
+            assert_eq!(&actual, expected, "pattern: {pattern}, source: {source}");
+        }
+    });
+}
+
+/// Check the order in which `QueryCursor::captures` returns the captures of all matches.
+pub fn assert_capture_order(rows: &[(&str, &str, &[&str])]) {
+    allocations::record(|| {
+        let language = get_language("json");
+        for (pattern, source, expected) in rows {
+            let query = Query::new(&language, pattern).unwrap();
+            let tree = parse(&language, source);
+            let mut cursor = QueryCursor::new();
+            let captures = cursor.captures(&query, tree.root_node(), source.as_bytes());
+            let actual = join_captures(&collect_captures(captures, &query, source));
+            assert_eq!(&actual, expected, "pattern: {pattern}, source: {source}");
+        }
+    });
 }
 
 pub fn collect_captures<'a>(
