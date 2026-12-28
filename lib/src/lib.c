@@ -6,6 +6,7 @@
 #include "./parser.c"
 #include "./point.c"
 #include "./query.c"
+#include "./query_builder.c"
 #include "./stack.c"
 #include "./subtree.c"
 #include "./tree_cursor.c"

@@ -356,7 +356,7 @@ fn join_captures(captures: &[(&str, &str)]) -> Vec<String> {
 }
 
 /// The captures of each match, without the empty matches of patterns that can match nothing.
-pub fn captures_by_match(language: &Language, pattern: &str, source: &str) -> Vec<Vec<String>> {
+fn captures_by_match(language: &Language, pattern: &str, source: &str) -> Vec<Vec<String>> {
     println!("pattern: {pattern}, source: {source}");
     let query = Query::new(language, pattern).unwrap();
     let tree = parse(language, source);

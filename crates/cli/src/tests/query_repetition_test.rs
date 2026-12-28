@@ -8,7 +8,7 @@ use super::helpers::{
     allocations,
     fixtures::get_language,
     hang_limit::{run_with_hang_limit, test_name},
-    query_helpers::{assert_captures, captures_by_match, collect_matches},
+    query_helpers::{assert_captures, collect_matches},
 };
 
 #[test]
@@ -209,7 +209,7 @@ fn test_anchors_and_fields_around_repeated_optional_patterns() {
     );
 }
 
-/// Within an alternation, these queries never looped forever. Their results have not changed.
+/// Within an alternation, these queries never looped forever.
 #[test]
 fn test_capture_on_alternation_with_repeated_optional_pattern() {
     run_with_hang_limit(
@@ -219,12 +219,15 @@ fn test_capture_on_alternation_with_repeated_optional_pattern() {
                 (
                     "(document [(string) (((number)? @n)+ (null) @z)] @v)",
                     "1 2 null true",
-                    &[&["n 1", "v 1", "n 2", "v 2", "z null"]],
+                    &[
+                        &["n 1", "v 1", "n 2", "v 2", "z null"],
+                        &["z null", "v null"],
+                    ],
                 ),
                 (
                     "(document [(string) (((number)? @n)+ (null) @z)] @v)",
                     "null true",
-                    &[&["z null"]],
+                    &[&["z null", "v null"]],
                 ),
             ]);
         },
@@ -367,8 +370,7 @@ fn test_alternation_with_repeated_predicate() {
     );
 }
 
-/// These inputs have only one repetition of the branch. If there are more, the loop back to the
-/// branch still leads to a step that matches any node.
+/// The predicate does not change what the branch matches, or where it repeats.
 #[test]
 fn test_repeated_branch_that_starts_with_repeated_predicate() {
     run_with_hang_limit(
@@ -380,7 +382,15 @@ fn test_repeated_branch_that_starts_with_repeated_predicate() {
                 "(document [(X (number) @n)* (string)] (true))",
                 "(document [(string) (X (number) @n)+ (null)] (true) @t)",
             ];
-            let sources = ["1 true", "1 null true", r#""s" 1 true"#, r#"1 "s" true"#];
+            let sources = [
+                "1 true",
+                "1 null true",
+                "1 2 true",
+                "1 null 2 true",
+                "1 2 null 3 4 true",
+                r#""s" 1 true"#,
+                r#"1 "s" true"#,
+            ];
             allocations::record(|| {
                 let language = get_language("json");
                 for context in contexts {
@@ -397,8 +407,7 @@ fn test_repeated_branch_that_starts_with_repeated_predicate() {
     );
 }
 
-/// A branch's label is only on its first step. If that step is a repeated predicate, then the
-/// loop back to it is what captures the branch's node, so the loop must stay.
+/// The capture applies to the branch's first node, which comes after the predicate.
 #[test]
 fn test_captures_on_repeated_branch_that_starts_with_repeated_predicate() {
     run_with_hang_limit(
@@ -413,12 +422,11 @@ fn test_captures_on_repeated_branch_that_starts_with_repeated_predicate() {
                 assert_captures(&[(pattern, "1 null", &[&["g 1", "z null"]])]);
             }
 
-            // The second number should be captured too, so only check the first one.
-            let language = get_language("json");
-            let pattern = "(document [((((#set! a b))*)+ (number)) @g (string)] (true))";
-            let matches = captures_by_match(&language, pattern, "1 2 true");
-            let mut captures = matches.iter().flatten();
-            assert!(captures.any(|capture| capture == "g 1"), "{matches:?}");
+            assert_captures(&[(
+                "(document [((((#set! a b))*)+ (number)) @g (string)] (true))",
+                "1 2 true",
+                &[&["g 1"], &["g 2"]],
+            )]);
         },
     );
 }

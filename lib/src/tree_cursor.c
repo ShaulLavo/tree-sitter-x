@@ -524,6 +524,32 @@ void ts_tree_cursor_current_status(
   }
 }
 
+// Private - Determine if a visible ancestor of the current node has later named siblings. The
+// current node's parent has the level one.
+bool ts_tree_cursor_ancestor_has_later_named_siblings(const TSTreeCursor *_self, uint32_t level) {
+  // Look at the ancestor with a cursor that shares the same stack, but ends sooner.
+  TreeCursor ancestor = *(const TreeCursor *)_self;
+  const void *ancestor_cursor = &ancestor;
+  while (level > 0 && ancestor.stack.size > 1) {
+    ancestor.stack.size--;
+    if (ts_tree_cursor_is_visible(&ancestor, ancestor.stack.size - 1)) level--;
+  }
+
+  TSFieldId field_id;
+  bool has_later_siblings, has_later_named_siblings, can_have_later_siblings_with_this_field;
+  uint32_t supertype_count = 0;
+  ts_tree_cursor_current_status(
+    ancestor_cursor,
+    &field_id,
+    &has_later_siblings,
+    &has_later_named_siblings,
+    &can_have_later_siblings_with_this_field,
+    NULL,
+    &supertype_count
+  );
+  return has_later_named_siblings;
+}
+
 uint32_t ts_tree_cursor_current_depth(const TSTreeCursor *_self) {
   const TreeCursor *self = (const TreeCursor *)_self;
   uint32_t depth = 0;

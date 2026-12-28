@@ -69,17 +69,52 @@ function rangeList(ranges: { startIndex: number; endIndex: number }[]) {
   return ranges.map((r) => `${r.startIndex}-${r.endIndex}`);
 }
 
-function checkAnalysis(source: string, a: ours.Query, b: ours.Query) {
+// Upstream reports that these steps are guaranteed to match once they are reached. They are the later
+// branches of alternations, or come after one, and the node can match an earlier branch instead.
+// Each entry is a line number in the highlights query, and the rest of that line.
+const WRONG_UPSTREAM_GUARANTEES: Partial<Record<string, string[]>> = {
+  php: [
+    '85: (qualified_name',
+    '87: (name) @type',
+    '87: @type',
+    '121: (qualified_name (name) @constructor)',
+    '122: (relative_name (name) @constructor)',
+    '137: (qualified_name (name) @type)',
+    '138: (relative_name (name) @type)',
+    '146: (qualified_name (name) @type)',
+    '147: (relative_name (name) @type)',
+    '162: (relative_name (name))',
+    '163: (name)',
+    '164: @function)',
+  ],
+  ruby: [
+    '46: (constant)] @function.method)',
+    '46: @function.method)',
+    '46: .method)',
+  ],
+};
+
+function lineAt(source: string, index: number) {
+  const line = source.slice(0, index).split('\n').length;
+  return `${line}: ${source.slice(index).split('\n', 1)[0]}`;
+}
+
+function checkAnalysis(source: string, a: ours.Query, b: ours.Query, wrongGuarantees: string[] = []) {
   expect(a.patternCount()).toBe(b.patternCount());
   for (let i = 0; i < a.patternCount(); i++) {
     expect(a.isPatternRooted(i)).toBe(b.isPatternRooted(i));
     expect(a.isPatternNonLocal(i)).toBe(b.isPatternNonLocal(i));
   }
   // Check pattern boundaries, alternatives, capture names and quantifiers.
+  const missingGuarantees = [];
   for (let index = 0; index < source.length; index++) {
     if (!'([."@!?*+'.includes(source[index])) continue;
-    expect(a.isPatternGuaranteedAtStep(index)).toBe(b.isPatternGuaranteedAtStep(index));
+    const isGuaranteed = a.isPatternGuaranteedAtStep(index);
+    if (isGuaranteed === b.isPatternGuaranteedAtStep(index)) continue;
+    expect(isGuaranteed).toBe(false);
+    missingGuarantees.push(lineAt(source, index));
   }
+  expect(missingGuarantees).toEqual(wrongGuarantees);
 }
 
 function compareHighlightCaptures(a: ours.Query, b: ours.Query, tree: ours.Tree, reference: ours.Tree) {
@@ -95,20 +130,30 @@ interface EndAnchorCase {
   input: string;
   source: string;
   starts: number[];
+  // The starts in upstream, if it is wrong.
+  upstreamStarts?: number[];
   pattern: number;
+}
+
+function isOuterCapture({ name }: { name: string }) {
+  return name === 'c' || name === 's';
 }
 
 function outerCaptureStarts(query: ours.Query, tree: ours.Tree, pattern: number) {
   return query.matches(tree.rootNode)
     .filter(match => match.patternIndex === pattern)
     .flatMap(match => match.captures)
-    .filter(capture => capture.name === 'c' || capture.name === 's')
+    .filter(isOuterCapture)
     .map(capture => capture.node.startIndex);
+}
+
+function innerCaptureList(query: ours.Query, tree: ours.Tree) {
+  return captureList(query.captures(tree.rootNode).filter(capture => !isOuterCapture(capture)));
 }
 
 function checkEndAnchor(
   language: ours.Language, referenceLanguage: ours.Language,
-  { input, source, starts, pattern }: EndAnchorCase,
+  { input, source, starts, upstreamStarts, pattern }: EndAnchorCase,
 ) {
   const parser = new ours.Parser().setLanguage(language);
   const referenceParser = new upstream.Parser().setLanguage(referenceLanguage);
@@ -118,7 +163,16 @@ function checkEndAnchor(
   const reference = new upstream.Query(referenceLanguage, source);
   try {
     expect(outerCaptureStarts(query, tree, pattern)).toEqual(starts);
-    compareHighlightCaptures(query, reference, tree, referenceTree);
+    expect(outerCaptureStarts(reference, referenceTree, pattern)).toEqual(upstreamStarts ?? starts);
+    if (!upstreamStarts) {
+      compareHighlightCaptures(query, reference, tree, referenceTree);
+      return;
+    }
+    // Everything but the outer captures is the same, and all ways to get the captures agree.
+    expect(innerCaptureList(query, tree)).toEqual(innerCaptureList(reference, referenceTree));
+    expect(captureList(query.captures(tree.rootNode)).toSorted())
+      .toEqual(captureList(query.matches(tree.rootNode).flatMap(match => match.captures)).toSorted());
+    compareHighlightCaptures(query, query, tree, tree);
   } finally {
     query.delete();
     reference.delete();
@@ -135,28 +189,30 @@ beforeAll(async () => {
 });
 
 describe('differential against upstream web-tree-sitter', () => {
-  // Skipping an optional child moves its end anchor to the last matched node,
-  // which can be the root of the pattern.
+  // If all of a node's child patterns are skipped, then an end anchor has nothing to apply to. It
+  // only matters if there is also an anchor before every child pattern. Then the node must not have
+  // any named children. Upstream applies the end anchor to the node itself, so it requires that the
+  // node is the last child of its own parent.
   describe('end anchors on skipped children', () => {
     const cases = [
       { input: '[{"b":2,"c":3}, 1]', source: '(object . (pair)? @d .) @c', starts: [] },
       { input: '[{"b":2,"c":3}, 1]', source: '(object . (pair)* @d .) @c', starts: [] },
       { input: '[{"b":2}, 1]', source: '(object . (pair)? @d .) @c', starts: [1] },
-      { input: '["ab", 1]', source: '(string (escape_sequence)? @e .) @s', starts: [] },
-      { input: '[{}, {}]', source: '(object (pair)? @d .) @c', starts: [5] },
-      { input: '[{}, {}]', source: '(object (pair)* @d .) @c', starts: [5] },
-      { input: '[{}, {}]', source: '(object (pair)? (comment)? .) @c', starts: [5] },
-      { input: '[{}, {}]', source: '(object [(pair) (comment)]? @d .) @c', starts: [5] },
-      { input: '[{}, {}]', source: '[(object (pair)? .) (array (object)? .)] @c', starts: [0, 5] },
-      { input: '[[{}, {}], 1]', source: '(array (object (pair)? @d .) @c)', starts: [6] },
+      { input: '["ab", 1]', source: '(string (escape_sequence)? @e .) @s', starts: [1], upstreamStarts: [] },
+      { input: '[{}, {}]', source: '(object (pair)? @d .) @c', starts: [1, 5], upstreamStarts: [5] },
+      { input: '[{}, {}]', source: '(object (pair)* @d .) @c', starts: [1, 5], upstreamStarts: [5] },
+      { input: '[{}, {}]', source: '(object (pair)? (comment)? .) @c', starts: [1, 5], upstreamStarts: [5] },
+      { input: '[{}, {}]', source: '(object [(pair) (comment)]? @d .) @c', starts: [1, 5], upstreamStarts: [5] },
+      { input: '[{}, {}]', source: '[(object (pair)? .) (array (object)? .)] @c', starts: [1, 0, 5], upstreamStarts: [0, 5] },
+      { input: '[[{}, {}], 1]', source: '(array (object (pair)? @d .) @c)', starts: [2, 6], upstreamStarts: [6] },
     ];
     // The first keeps a match in progress while objects are visited. The second does not.
     const pending = '(array (object)+ @z)';
     const finished = '(number) @z';
-    const variants = cases.flatMap(({ input, source, starts }) => [
-      { input, source, starts, pattern: 0 },
-      { input, source: `${source} ${pending}`, starts, pattern: 0 },
-      { input, source: `${finished} ${source}`, starts, pattern: 1 },
+    const variants = cases.flatMap(({ source, ...result }) => [
+      { ...result, source, pattern: 0 },
+      { ...result, source: `${source} ${pending}`, pattern: 0 },
+      { ...result, source: `${finished} ${source}`, pattern: 1 },
     ]);
 
     let language: ours.Language;
@@ -206,7 +262,7 @@ describe('differential against upstream web-tree-sitter', () => {
 
       const queries = typeof oursQuery !== 'string' && oursQuery && typeof upstreamQuery !== 'string' && upstreamQuery
         ? [oursQuery, upstreamQuery] as const : null;
-      if (queries && source) checkAnalysis(source, queries[0], queries[1]);
+      if (queries && source) checkAnalysis(source, queries[0], queries[1], WRONG_UPSTREAM_GUARANTEES[name]);
 
       const inputs = corpusInputs(grammarDir(repository));
       expect(inputs.length).toBeGreaterThan(0);

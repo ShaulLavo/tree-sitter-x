@@ -5502,9 +5502,17 @@ fn test_query_is_pattern_non_local() {
         },
         Row {
             description: "siblings that can occur in a class body, wildcard root",
-            pattern: r"(_ (method_definition) (method_definition)) @foo",
+            pattern: r"(_ (method_definition) @bar (method_definition) @baz) @foo",
             language: get_language("javascript"),
             is_non_local: true,
+        },
+        Row {
+            // Every match has to start at the wildcard, because starting at a later child would
+            // give the same match again.
+            description: "siblings without captures, wildcard root",
+            pattern: r"(_ (method_definition) (method_definition)) @foo",
+            language: get_language("javascript"),
+            is_non_local: false,
         },
         Row {
             description: "top-level repetitions that can occur in a class body",
@@ -5864,8 +5872,6 @@ fn test_query_quantified_captures() {
             ",
             // This should be identical to the `*` quantifier.
             captures: &[
-                ("comment", "// foo"),
-                ("comment", "// foo"),
                 ("comment", "// foo"),
                 ("comment", "// bar"),
                 ("comment", "// baz"),
