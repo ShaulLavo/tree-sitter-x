@@ -32,6 +32,22 @@ it('rejects incomplete three-engine benchmark cycles before building the grammar
   expect(result.stderr).toContain('positive multiple of 6 rounds');
 });
 
+// The baseline differs from this build only in its Wasm, which cannot compile.
+// Results for it would come from another engine's runtime.
+it.each([{ mode: 'warm', flags: [] }, { mode: 'cold', flags: ['--cold'] }])(
+  'loads the baseline runtime in a $mode benchmark with identical JavaScript', ({ flags }) => {
+    for (const file of ['package.json', 'web-tree-sitter.js']) cpSync(join(web, file), join(scratch, file));
+    writeFileSync(join(scratch, 'web-tree-sitter.wasm'), 'invalid wasm');
+    const result = spawnSync(process.execPath, [
+      'script/bench-lezer.mjs', '--baseline', scratch,
+      '--grammar', '../../target/release/tree-sitter-typescript.wasm',
+      '--corpus', 'repeated', '--units', '1024', '--edits', '1', ...flags,
+    ], { cwd: web, encoding: 'utf8', timeout: 60_000 });
+    expect(result.stderr).toContain('WebAssembly.compile(): expected magic word');
+    expect(result.stdout).toBe('');
+    expect(result.status).toBe(1);
+  }, 60_000);
+
 describe('web bundle subprocess', () => {
   it('fails when the real bundler cannot resolve its entry point', () => {
     const result = run(join(web, 'script/build.ts'), scratch);

@@ -121,10 +121,15 @@ describe('differential against upstream web-tree-sitter', () => {
       { input, source: `${finished} ${source}`, starts, pattern: 1 },
     ]);
 
-    it.each(variants)('matches $source in $input', async ({ input, source, starts, pattern }) => {
+    let language: ours.Language;
+    let referenceLanguage: ours.Language;
+    beforeAll(async () => {
       const bytes = readFileSync(path.join(root, 'target/release/tree-sitter-json.wasm'));
-      const language = await ours.Language.load(bytes);
-      const referenceLanguage = await upstream.Language.load(bytes);
+      language = await ours.Language.load(bytes);
+      referenceLanguage = await upstream.Language.load(bytes);
+    });
+
+    it.each(variants)('matches $source in $input', ({ input, source, starts, pattern }) => {
       const parser = new ours.Parser().setLanguage(language);
       const referenceParser = new upstream.Parser().setLanguage(referenceLanguage);
       const tree = parser.parse(input)!;

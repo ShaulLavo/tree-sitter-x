@@ -181,8 +181,8 @@ from an older `parser.c` keeps its original table encoding. Both forms load
 through `Language.load`. Regenerating a grammar can renumber parse states, so
 use the same grammar build when comparing numeric state IDs.
 
-See the [TypeScript benchmark](bench-lezer.md) for transfer sizes and timings
-using the public package.
+See the [TypeScript benchmark](https://github.com/ShaulLavo/tree-sitter-x/blob/master/lib/binding_web/bench-lezer.md)
+for transfer sizes and timings using the public package.
 
 ### Wasm compatibility
 
