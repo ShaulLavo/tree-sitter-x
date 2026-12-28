@@ -3,10 +3,12 @@ mod wasm;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
+    hash::{Hash, Hasher},
     mem::swap,
 };
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use hashbrown::HashTable;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -19,7 +21,7 @@ use super::{
     rules::{Alias, AliasMap, Symbol, SymbolType, SymbolView, TokenSet},
     strpool::{StrId, StrPool},
     tables::{
-        AdvanceAction, FieldLocation, GotoAction, LexState, LexTable, ParseAction, ParseTable,
+        AdvanceAction, FieldLocation, LexState, LexTable, ParseAction, ParseStateId, ParseTable,
     },
 };
 use crate::tables::ActionListId;
@@ -1397,10 +1399,7 @@ impl Generator {
                     self,
                     "[{}] = STATE({}),",
                     self.symbol_ids[symbol],
-                    match action {
-                        GotoAction::Goto(state) => *state as usize,
-                        GotoAction::ShiftExtra => i,
-                    }
+                    action.target_state(i as ParseStateId)
                 );
             }
 
@@ -1443,18 +1442,21 @@ impl Generator {
         add_line!(self, "static const uint16_t ts_small_parse_table[] = {{");
         indent!(self);
 
+        let row_owners = self.small_state_row_owners();
         let mut next_table_index = 0;
-        let mut small_state_indices = Vec::with_capacity(
-            self.parse_table
-                .states
-                .len()
-                .saturating_sub(self.large_state_count),
-        );
-        let mut small_state_rows =
-            FxHashMap::<Vec<((u32, SymbolType), Vec<Symbol>)>, (usize, usize)>::default();
+        let mut small_state_indices = Vec::with_capacity(row_owners.len());
         let mut symbols_by_value = FxHashMap::<(u32, SymbolType), Vec<Symbol>>::default();
 
-        for state_index in self.large_state_count..self.parse_table.states.len() {
+        for (state_index, owner) in (self.large_state_count..).zip(row_owners) {
+            if owner != state_index {
+                small_state_indices.push(small_state_indices[owner - self.large_state_count]);
+                if let Some(table) = packed {
+                    table.small_alias(state_index - owner);
+                }
+                continue;
+            }
+            small_state_indices.push(next_table_index);
+
             let state = &self.parse_table.states[state_index];
             symbols_by_value.clear();
 
@@ -1469,12 +1471,9 @@ impl Generator {
                     .push(symbol);
             }
             for (symbol, action) in state.nonterminal_entries.iter() {
-                let state_id = match action {
-                    GotoAction::Goto(i) => *i,
-                    GotoAction::ShiftExtra => state_index as u32,
-                };
+                let target_state = action.target_state(state_index as ParseStateId);
                 symbols_by_value
-                    .entry((state_id, SymbolType::NonTerminal))
+                    .entry((target_state, SymbolType::NonTerminal))
                     .or_default()
                     .push(*symbol);
             }
@@ -1487,24 +1486,10 @@ impl Generator {
             values_with_symbols
                 .sort_unstable_by_key(|((_, kind), symbols)| (symbols.len(), *kind, symbols[0]));
 
-            let previous = small_state_rows.get(&values_with_symbols).copied();
             if let Some(table) = packed {
-                table.small(
-                    self,
-                    state_index,
-                    previous.map(|(_, state)| state),
-                    &values_with_symbols,
-                );
+                table.small(self, state_index, &values_with_symbols);
             }
-            if let Some((offset, _)) = previous {
-                small_state_indices.push(offset);
-                continue;
-            }
-
-            let row_index = next_table_index;
-            small_state_indices.push(row_index);
             self.add_small_parse_table_row(&mut next_table_index, &values_with_symbols);
-            small_state_rows.insert(values_with_symbols, (row_index, state_index));
         }
 
         dedent!(self);
@@ -1516,16 +1501,58 @@ impl Generator {
             "static const uint32_t ts_small_parse_table_map[] = {{"
         );
         indent!(self);
-        for i in self.large_state_count..self.parse_table.states.len() {
-            add_line!(
-                self,
-                "[SMALL_STATE({i})] = {},",
-                small_state_indices[i - self.large_state_count]
-            );
+        for (i, table_index) in (self.large_state_count..).zip(small_state_indices) {
+            add_line!(self, "[SMALL_STATE({i})] = {table_index},");
         }
         dedent!(self);
         add_line!(self, "}};");
         add_line!(self, "");
+    }
+
+    /// For each small state, the first state that emits the same row. Rows match when the
+    /// terminal entries (interned symbol lists and canonicalized action lists) and resolved
+    /// non-terminal gotos are identical, even when lex modes or reserved words differ.
+    fn small_state_row_owners(&self) -> Vec<usize> {
+        let small_states = self.large_state_count..self.parse_table.states.len();
+        let mut owners = HashTable::<usize>::with_capacity(small_states.len());
+        small_states
+            .map(|state| {
+                *owners
+                    .entry(
+                        self.small_row_hash(state),
+                        |&other| self.small_rows_equal(other, state),
+                        |&other| self.small_row_hash(other),
+                    )
+                    .or_insert(state)
+                    .get()
+            })
+            .collect()
+    }
+
+    fn small_row_hash(&self, state_index: usize) -> u64 {
+        let mut hasher = FxHasher::default();
+        self.parse_table.states[state_index]
+            .terminal_entries
+            .hash(&mut hasher);
+        for goto in self.resolved_gotos(state_index) {
+            goto.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn small_rows_equal(&self, a: usize, b: usize) -> bool {
+        let states = &self.parse_table.states;
+        states[a].terminal_entries == states[b].terminal_entries
+            && self.resolved_gotos(a).eq(self.resolved_gotos(b))
+    }
+
+    fn resolved_gotos(&self, state_index: usize) -> impl Iterator<Item = (Symbol, ParseStateId)> {
+        self.parse_table.states[state_index]
+            .nonterminal_entries
+            .iter()
+            .map(move |(&symbol, action)| {
+                (symbol, action.target_state(state_index as ParseStateId))
+            })
     }
 
     fn add_small_parse_table_row(

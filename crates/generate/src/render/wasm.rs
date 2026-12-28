@@ -7,7 +7,7 @@ use std::{collections::VecDeque, fmt::Write as _};
 
 use rustc_hash::FxHashMap;
 
-use super::{ActionListId, Generator, GotoAction, ParseAction, Symbol, SymbolType};
+use super::{ActionListId, Generator, ParseAction, ParseStateId, Symbol, SymbolType};
 use crate::tables::ParseState;
 
 #[derive(Default)]
@@ -131,10 +131,7 @@ fn dense_row(g: &Generator, i: usize, ids: &FxHashMap<ActionListId, u32>) -> Vec
         row[symbol_id(g, symbol)] = ids[action] as u16;
     }
     for (&symbol, goto) in state.nonterminal_entries.iter() {
-        row[symbol_id(g, symbol)] = match *goto {
-            GotoAction::Goto(id) => id as u16,
-            GotoAction::ShiftExtra => i as u16,
-        };
+        row[symbol_id(g, symbol)] = goto.target_state(i as ParseStateId) as u16;
     }
     row
 }
@@ -221,20 +218,20 @@ impl Packed {
         }
     }
 
-    // Tag zero aliases an existing row. Tag one reuses its symbol groups
-    // with new action values. Larger tags introduce a complete row.
+    // Tag zero aliases the row of an earlier state.
+    pub(super) fn small_alias(&mut self, distance: usize) {
+        self.small_rows.push(0);
+        self.small_rows.push(distance);
+    }
+
+    // Tag one reuses the symbol groups of an earlier row with new action
+    // values. Larger tags introduce a complete row.
     pub(super) fn small(
         &mut self,
         g: &Generator,
         state: usize,
-        previous: Option<usize>,
         groups: &[((u32, SymbolType), Vec<Symbol>)],
     ) {
-        if let Some(first) = previous {
-            self.small_rows.push(0);
-            self.small_rows.push(state - first);
-            return;
-        }
         let mut layout = Vec::with_capacity(groups.len());
         let mut values = Vec::with_capacity(groups.len());
         self.small_words += 1;
