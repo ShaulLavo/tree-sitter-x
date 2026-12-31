@@ -365,6 +365,18 @@ describe('Node', () => {
         expect(slash.text).toBe('/');
       });
     });
+
+    it('reads node and cursor text by row and column across short chunks', () => {
+      const lines = ['abc;\n', 'def;'];
+      const expected = lines.join('');
+      tree = parser.parse((_, { row, column }) => lines[row]?.slice(column, column + 2))!;
+      const root = tree.rootNode;
+      using cursor = tree.walk();
+
+      expect(root.text).toBe(expected);
+      expect(root.startPosition).toEqual({ row: 0, column: 0 });
+      expect(cursor.nodeText).toBe(expected);
+    });
   });
 
   describe('.descendantCount', () => {
