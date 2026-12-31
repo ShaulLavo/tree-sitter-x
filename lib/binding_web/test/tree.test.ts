@@ -36,6 +36,20 @@ describe('Tree', () => {
     let input: string;
     let edit: Edit;
 
+    it('keeps the default included range reusable after an insertion', () => {
+      input = 'a;';
+      tree = parser.parse(input)!;
+      const [range] = tree.getIncludedRanges();
+
+      [input, edit] = spliceInput(input, 1, 0, 'x');
+      const includedRanges = [edit.editRange(range)];
+      tree.edit(edit);
+      expect(includedRanges).toEqual(tree.getIncludedRanges());
+
+      using reparsed = parser.parse(input, tree, { includedRanges })!;
+      expect(reparsed.rootNode.text).toBe('ax;');
+    });
+
     it('updates the positions of nodes', () => {
       input = 'abc + cde';
       tree = parser.parse(input)!;
