@@ -1,5 +1,14 @@
 import { Point, Range } from "./constants";
 
+const UINT32_MAX = 0xffffffff;
+const MAX_CODE_UNITS = UINT32_MAX >>> 1;
+
+function hasOpenEnd({ endIndex, endPosition }: Range): boolean {
+  if (endIndex === Number.MAX_SAFE_INTEGER) return true;
+  // The native default uses UINT32_MAX for all three fields. Only indices and columns convert to UTF-16 units.
+  return endIndex === MAX_CODE_UNITS && endPosition.row === UINT32_MAX && endPosition.column === MAX_CODE_UNITS;
+}
+
 export class Edit {
   /** The start position of the change. */
   startPosition: Point;
@@ -84,21 +93,19 @@ export class Edit {
       endPosition: { ...range.endPosition }
     };
 
-    if (range.endIndex >= this.oldEndIndex) {
-      if (range.endIndex !== Number.MAX_SAFE_INTEGER) {
-        newRange.endIndex = this.newEndIndex + (range.endIndex - this.oldEndIndex);
-        newRange.endPosition = {
-          row: this.newEndPosition.row + (range.endPosition.row - this.oldEndPosition.row),
-          column: range.endPosition.row === this.oldEndPosition.row
-            ? this.newEndPosition.column + (range.endPosition.column - this.oldEndPosition.column)
-            : range.endPosition.column,
-        };
-        if (newRange.endIndex < this.newEndIndex) {
-          newRange.endIndex = Number.MAX_SAFE_INTEGER;
-          newRange.endPosition = { row: Number.MAX_SAFE_INTEGER, column: Number.MAX_SAFE_INTEGER };
-        }
+    if (range.endIndex >= this.oldEndIndex && !hasOpenEnd(range)) {
+      newRange.endIndex = this.newEndIndex + (range.endIndex - this.oldEndIndex);
+      newRange.endPosition = {
+        row: this.newEndPosition.row + (range.endPosition.row - this.oldEndPosition.row),
+        column: range.endPosition.row === this.oldEndPosition.row
+          ? this.newEndPosition.column + (range.endPosition.column - this.oldEndPosition.column)
+          : range.endPosition.column,
+      };
+      if (newRange.endIndex < this.newEndIndex) {
+        newRange.endIndex = Number.MAX_SAFE_INTEGER;
+        newRange.endPosition = { row: Number.MAX_SAFE_INTEGER, column: Number.MAX_SAFE_INTEGER };
       }
-    } else if (range.endIndex > this.startIndex) {
+    } else if (range.endIndex > this.startIndex && range.endIndex < this.oldEndIndex) {
       newRange.endIndex = this.startIndex;
       newRange.endPosition = { ...this.startPosition };
     }

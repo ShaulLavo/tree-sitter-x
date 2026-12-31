@@ -10,23 +10,28 @@ import { newFinalizer } from './finalization_registry';
 /** @internal */
 export function getText(tree: Tree, startIndex: number, endIndex: number, startPosition: Point): string {
   const length = endIndex - startIndex;
-  let result = tree.textCallback(startIndex, startPosition, endIndex);
-  if (result) {
-    startIndex += result.length;
-    while (startIndex < endIndex) {
-      const string = tree.textCallback(startIndex, startPosition, endIndex);
-      if (string && string.length > 0) {
-        startIndex += string.length;
-        result += string;
-      } else {
-        break;
-      }
-    }
-    if (startIndex > endIndex) {
-      result = result.slice(0, length);
-    }
+  let chunk = tree.textCallback(startIndex, startPosition, endIndex);
+  if (!chunk) return '';
+
+  let result = chunk;
+  while (result.length < length) {
+    startPosition = advancePoint(startPosition, chunk);
+    chunk = tree.textCallback(startIndex + result.length, startPosition, endIndex);
+    if (!chunk) break;
+    result += chunk;
   }
-  return result ?? '';
+  return result.length > length ? result.slice(0, length) : result;
+}
+
+function advancePoint({ row, column }: Point, chunk: string): Point {
+  let lineStart = 0;
+  while (true) {
+    const newline = chunk.indexOf('\n', lineStart);
+    if (newline < 0) return { row, column: column + (chunk.length - lineStart) };
+    row++;
+    column = 0;
+    lineStart = newline + 1;
+  }
 }
 
 const finalizer = newFinalizer((address: number) => {
